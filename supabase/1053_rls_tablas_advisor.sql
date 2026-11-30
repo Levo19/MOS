@@ -14,6 +14,12 @@
 --     recomputar_dia), así que corren como postgres y no las afecta RLS.
 --   * Ninguna está en la publicación de Realtime ni tiene vistas o triggers que dependan de ellas.
 --   * Cron corre como postgres.
+-- Re-auditoría 29-nov (vivo, solo lectura): ACL/RLS/políticas idénticas a la foto del 20-nov (la guarda pasa);
+--   38 funciones tocan estas tablas: 36 DEFINER dueño postgres + las 2 INVOKER de arriba (solo llamadas desde
+--   DEFINER: recomputar_dia, nota_sesion_get/set); 0 vistas, 0 triggers, 0 FK, 0 en Realtime; cron como postgres;
+--   pg_stat_statements (~7 h, 6375 llamadas de PostgREST): 0 lecturas/escrituras REST directas a las 7 tablas
+--   y 0 llamadas directas a _nota_puede/_venta_cobrada_persona_dia. Grep de fronts/Edges/GAS: solo
+--   ProyectoMOS/js/api.js:3025/3029/3054 vía RPC sunat_voucher_* con JWT de mint-mos (authenticated).
 -- Arreglo (convención MOS 1045/1051): RLS encendido SIN políticas (deny-all para anon/authenticated)
 -- + revoke all a public/anon/authenticated. postgres y service_role siguen igual (bypass RLS).
 -- Así se cierra además la puerta real: hoy cualquier sesión anon puede BORRAR mos.sunat_voucher por REST.
