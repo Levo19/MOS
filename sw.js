@@ -71,7 +71,8 @@ const ASSETS  = [
   // para forzar download nuevo. Sin esto el HTTP cache podía servir versión
   // vieja del archivo (los bumps de sw.js no invalidan recursos no-listados).
   './assets/membrete/membrete-modal.js?v=' + VERSION,
-  './assets/seguridad/seguridad-modal.js?v=' + VERSION
+  './assets/seguridad/seguridad-modal.js?v=' + VERSION,
+  './assets/storage/telemetria-storage.js?v=' + VERSION   // [1066]
 ];
 
 // ── Instalar: cachear secuencial con reporte de progreso ──
