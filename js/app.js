@@ -54,7 +54,7 @@ const MOS = (() => {
   };
 
   function _getSession()      { try { return JSON.parse(localStorage.getItem(SESSION_KEY)); } catch { return null; } }
-  function _saveSession(s)    { localStorage.setItem(SESSION_KEY, JSON.stringify(s)); }
+  function _saveSession(s)    { _lsSetCritico(SESSION_KEY, JSON.stringify(s)); }
   function _clearSession()    { localStorage.removeItem(SESSION_KEY); }
 
   // ── AUDIT CONTEXT — quién/cuándo/dónde para auditoría ──────────
@@ -12926,7 +12926,7 @@ const MOS = (() => {
       if (f.precioEd > 0) canon[f.x.idCanonico] = { precio: f.precioEd };
       (f.satelites || []).forEach(s => { if (s.p && s.p.idProducto) sat[s.p.idProducto] = { precio: s.precioEd, incluido: !!s.incluido, manual: !!s.manual }; });
     });
-    try { localStorage.setItem(key, JSON.stringify({ canon, sat, ts: Date.now() })); } catch(_){}
+    try { _lsSetCritico(key, JSON.stringify({ canon, sat, ts: Date.now() })); } catch(_){}
   }
   function _p2DraftSaveDebounced() { clearTimeout(S._p2DraftT); S._p2DraftT = setTimeout(_p2DraftSave, 350); }
   function _p2DraftClear() { clearTimeout(S._p2DraftT); const key = S._paso2DraftKey; if (key) { try { localStorage.removeItem(key); } catch(_){} } }
@@ -18845,7 +18845,7 @@ const MOS = (() => {
   }
   function _provCarritosSave() {
     try {
-      localStorage.setItem(PROV_CARRITOS_KEY, JSON.stringify(S.provCarritos || {}));
+      _lsSetCritico(PROV_CARRITOS_KEY, JSON.stringify(S.provCarritos || {}));
       if (S.provCarritoActivoId) localStorage.setItem(PROV_CARRITO_ACTIVO_KEY, S.provCarritoActivoId);
       else localStorage.removeItem(PROV_CARRITO_ACTIVO_KEY);
     } catch {}
@@ -41263,7 +41263,7 @@ const MOS = (() => {
             if (!quedan) kill.push(k); else if (cambio) localStorage.setItem(k, JSON.stringify(all));
             continue;
           }
-          if (/^mos_(liq_|pn_cache)/.test(k)) {                                 // caches {ts}: 24h (agresivo: todas)
+          if (k === 'mos_liq_pendientes' || /^mos_(liq2_|pn_cache)/.test(k)) {   // solo cachés reales; mos_liq_seleccion / mos_liq_filtro_personas son trabajo del usuario: NUNCA                                 // caches {ts}: 24h (agresivo: todas)
             const o = JSON.parse(localStorage.getItem(k) || '{}');
             if (agresivo || !o.ts || Date.now() - o.ts > 864e5) kill.push(k); continue;
           }
@@ -41273,6 +41273,35 @@ const MOS = (() => {
     } catch(_) {}
     kill.forEach(k => { try { localStorage.removeItem(k); borradas++; } catch(_){} });
     return borradas;
+  }
+  // [Fase 0] Escritura de claves CRÍTICAS (MOS_SESSION, mos_prov_carritos, mos_p2_draft_*): no se pierden en silencio.
+  //   1) quota → liberar cachés propias vencidas y reintentar; 2) liberar regenerables AJENOS (lista exacta, se re-descargan)
+  //   y reintentar; 3) si aún falla → banner rojo persistente que no bloquea la UI y se quita solo cuando la clave se guarda.
+  const _LS_REGEN_AJENOS = ['wh_productos','wh_stock','wh_equivalencias','wh_proveedores','wh_zonas','wh_impresoras','wh_pn','wh_config','wh_ajustes','wh_auditorias_c','wh_ubicaciones','wh_guias','mosexpress_stock_zonas','mosexpress_db','mosexpress_meta_zona_cache','mosexpress_clima_v1'];
+  function _lsBannerCritico(k, falla) {
+    try {
+      const f = _lsSetCritico._f || (_lsSetCritico._f = {});
+      if (falla) f[k] = 1; else delete f[k];
+      let b = document.getElementById('mos-ls-critico');
+      if (!Object.keys(f).length) { if (b) b.remove(); return; }
+      if (!b) {
+        b = document.createElement('div'); b.id = 'mos-ls-critico';
+        b.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:99999;background:#dc2626;color:#fff;font:700 13px/1.3 system-ui,sans-serif;padding:8px 12px;text-align:center;pointer-events:none';
+        (document.body || document.documentElement).appendChild(b);
+      }
+      b.textContent = '⚠ Almacenamiento del navegador lleno: no se pudo guardar ' + Object.keys(f).join(', ') + '. Cierra otras pestañas/apps o limpia datos del sitio.';
+    } catch (_) {}
+  }
+  function _lsSetCritico(k, v) {
+    const ok = () => { _lsBannerCritico(k, false); return true; };
+    try { localStorage.setItem(k, v); return ok(); } catch (_) {}
+    try { _lsJanitor(false); localStorage.setItem(k, v); return ok(); } catch (_) {}
+    try {
+      _LS_REGEN_AJENOS.forEach(x => { try { localStorage.removeItem(x); } catch (_) {} });
+      localStorage.setItem(k, v); return ok();
+    } catch (_) {}
+    _lsBannerCritico(k, true);
+    return false;
   }
   // [Fase 0] setItem de cachés grandes regenerables: si hay QuotaExceeded libera SOLO las vencidas propias de MOS
   //   (el janitor jamás toca claves de ME/WH) y reintenta UNA vez. Si igual falla no hace nada más: se regenera.
