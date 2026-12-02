@@ -1,6 +1,54 @@
 // MOS Admin — api.js
 // 100% Supabase (PostgREST + Edge Functions). GAS MURIÓ el 14-ago-2026.
 
+// [perf · TANDA D] MosVis — pollers que NO consultan la base cuando nadie mira la pestaña.
+//   MosVis.poll(fn, ms) = setInterval con: (a) pausa si document.hidden, (b) guarda en vuelo (si fn devuelve
+//   una promesa, no se dispara otro tick hasta que termine), (c) backoff tras abort de red (api.js aborta a
+//   12 s pero la función sigue hasta ~30 s en la base: el siguiente intento espera max(2×ms, 30 s), duplica
+//   hasta 2 min) y (d) un tick de reanudación escalonado al volver a ser visible (≤2 s) si se saltó alguno.
+//   Devuelve el id de setInterval → se detiene con clearInterval(id) como siempre (se parchea para limpiar el registro).
+var MosVis = (function () {
+  var recs = {}, aborts = 0, listo = false;
+  function tick(r, force) {
+    if (document.hidden) { r.skipped = true; return; }
+    var now = Date.now();
+    if (r.busy && now - r.busySince < 60000) return;   // en vuelo (tope 60 s por si la promesa nunca resuelve)
+    if (!force && now < r.nextOk) return;
+    r.skipped = false; r.busy = true; r.busySince = now;
+    var a0 = aborts;
+    var fin = function () {
+      r.busy = false;
+      if (aborts > a0) { r.mult = Math.min(r.mult * 2, Math.max(2, Math.ceil(120000 / r.ms))); r.nextOk = Date.now() + Math.min(120000, Math.max(r.ms * r.mult, 30000)); }
+      else { r.mult = 1; r.nextOk = 0; }
+    };
+    var res;
+    try { res = r.fn(); } catch (e) { r.busy = false; try { console.warn('[MosVis]', e && e.message); } catch (_) {} return; }
+    if (res && typeof res.then === 'function') res.then(fin, fin); else fin();
+  }
+  function iniciar() {
+    if (listo) return; listo = true;
+    var ci = window.clearInterval;
+    window.clearInterval = function (id) { try { delete recs[id]; } catch (_) {} return ci.apply(window, arguments); };
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) return;
+      var i = 0;
+      Object.keys(recs).forEach(function (k) {
+        var r = recs[k]; if (!r || !r.skipped) return;
+        setTimeout(function () { if (recs[k]) tick(r, true); }, 150 * (i++));   // escalonado: sin ráfaga
+      });
+    });
+  }
+  function poll(fn, ms) {
+    iniciar();
+    var r = { fn: fn, ms: ms, busy: false, busySince: 0, skipped: false, nextOk: 0, mult: 1 };
+    r.id = setInterval(function () { tick(r, false); }, ms);
+    recs[r.id] = r;
+    return r.id;
+  }
+  return { poll: poll, noteAbort: function () { aborts++; }, oculta: function () { return !!document.hidden; } };
+})();
+window.MosVis = MosVis;
+
 const API = (() => {
   // ⚰️ [FUNERAL GAS 14-ago-2026] Aquí vivieron GAS_URL, getUrl(), _fetchConTimeout() y
   // _fetch() — la plomería del Apps Script. Los fall-throughs de lectura/escritura ahora
@@ -70,7 +118,7 @@ const API = (() => {
 
   function _sbFetchTimeout(url, opts, ms) {
     const ctrl = new AbortController();
-    const tid  = setTimeout(() => ctrl.abort(), ms || 12000);
+    const tid  = setTimeout(() => { try { MosVis.noteAbort(); } catch (_) {} ctrl.abort(); }, ms || 12000);
     return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(tid));
   }
 
@@ -3486,7 +3534,7 @@ const API = (() => {
   //    directas de FASE 1/2 ya consultan _serverFlags vía _mosFlag → en cuanto resuelve, la flota está al día.
   try {
     _cargarFlagsMOS();
-    const _flagsTid = setInterval(_cargarFlagsMOS, 120000);
+    const _flagsTid = MosVis.poll(_cargarFlagsMOS, 120000);   // [perf D] pausa con pestaña oculta + guarda en vuelo
     try { if (_flagsTid && _flagsTid.unref) _flagsTid.unref(); } catch (_) {}
   } catch (_) { /* nunca romper el arranque del módulo por los flags */ }
 
