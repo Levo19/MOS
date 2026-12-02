@@ -41,7 +41,7 @@ const q = async (sql, params) => (await c.query(sql, params)).rows;
 
 const IDP = 'ZZ-ENSAYO-1063';
 const NOM = 'ZZ Ensayo 1063';
-const D = { d1: crypto.randomUUID(), d2: crypto.randomUUID(), d3: crypto.randomUUID(), d4: crypto.randomUUID() };
+const D = { d1: crypto.randomUUID(), d2: crypto.randomUUID(), d3: crypto.randomUUID(), d4: crypto.randomUUID(), d5: crypto.randomUUID(), d6: crypto.randomUUID() };
 const TABLAS = ['dispositivos', 'liquidaciones_dia', 'accesos_dispositivos'];
 
 async function contadores() {
@@ -111,8 +111,10 @@ try {
      ($1, 'ZZ ensayo d1', 'mosExpress', 'ACTIVO', now() - interval '10 minutes', null, null, null),
      ($2, 'ZZ ensayo d2', 'mosExpress', 'ACTIVO', now() - interval '3 minutes', $5, 'ZONA-ZZ', null),
      ($3, 'ZZ ensayo d3', 'mosExpress', 'ACTIVO', now() - interval '1 minute', $5, 'ZONA-ZZ', null),
-     ($4, 'ZZ ensayo d4', 'mosExpress', 'ACTIVO', null, $5, 'ZONA-ZZ', null)`, [D.d1, D.d2, D.d3, D.d4, NOM]);
-  console.log(`sintéticos: idDia ${idDia} · d1 marca -10 min · d2 -3 min · d3 -1 min · d4 null`);
+     ($4, 'ZZ ensayo d4', 'mosExpress', 'ACTIVO', null, $5, 'ZONA-ZZ', null),
+     ($6, 'ZZ ensayo d5', 'mosExpress', 'ACTIVO', now() - interval '119 seconds', $5, 'ZONA-ZZ', null),
+     ($7, 'ZZ ensayo d6', 'mosExpress', 'ACTIVO', now() - interval '121 seconds', $5, 'ZONA-ZZ', null)`, [D.d1, D.d2, D.d3, D.d4, NOM, D.d5, D.d6]);
+  console.log(`sintéticos: idDia ${idDia} · d1 marca -10 min · d2 -3 min · d3 -1 min · d4 null · d5 -119 s · d6 -121 s`);
 
   const base = { idPersonal: IDP, nombre: NOM, rol: 'VENDEDOR', appOrigen: 'mosExpress', zona: 'ZONA-ZZ', deviceId: D.d1, esTemporal: true };
   const rip = x => ['select mos.registrar_ingreso_personal($1)::text j', [JSON.stringify({ ...base, ...x })]];
@@ -135,6 +137,8 @@ try {
     ['12 estado_bloqueo d3 con otra zona',              ebu(D.d3, 'ZONA-YY'), null],
     ['13 estado_bloqueo d4 (marca null)',               ebu(D.d4, 'ZONA-ZZ'), null],
     ['14 registrar_ingreso legacy (sin esLogin/sesionVigente)', rip({}), null],
+    ['15 estado_bloqueo poll a los 119 s (d5, sin cambios) -> debe escribir', ebu(D.d5, 'ZONA-ZZ'), null],
+    ['16 estado_bloqueo poll a los 121 s (d6, sin cambios) -> debe escribir', ebu(D.d6, 'ZONA-ZZ'), null],
   ];
 
   async function corrida() {

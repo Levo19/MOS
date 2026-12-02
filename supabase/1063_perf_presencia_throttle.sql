@@ -1,13 +1,15 @@
 -- 1063 · TANDA A2 (perf) · throttle de escrituras de presencia — MOS (rzbzdeipbtqkzjqdchqk)
--- Generado por 1063_generar.cjs desde pg_get_functiondef VIVO (2026-12-01 22:34 Lima). create or replace conserva firma,
+-- Generado por 1063_generar.cjs desde pg_get_functiondef VIVO (2026-12-01 22:45 Lima). create or replace conserva firma,
 -- SECURITY DEFINER, search_path y GRANTs.
 -- Cambios (NINGÚN dato de dinero; total_dia/monto_base/bono no se tocan en estas funciones):
 --   mos.registrar_ingreso_personal : dispositivos.ultima_conexion solo si > 2 min; UPDATE de liquidaciones_dia omitido
 --                                    solo si la fila ya está igual y su marca < 1 min; upsert de accesos idem 1 min.
 --   mos.heartbeat_personal         : liquidaciones_dia solo si marca > 1 min o estado_sesion cambiaría; dispositivos > 2 min.
 --                                    El retorno ok se conserva (si la fila existe y no se reescribió, ok=true).
---   mos.estado_bloqueo_usuario     : dispositivos solo si marca > 2 min o cambian sesión/zona/estación.
--- Umbral de dispositivos = 2 min (no 5): el panel MOS cuenta equipos ME "en línea" con Ultima_Conexion < 5 min.
+--   mos.estado_bloqueo_usuario     : dispositivos solo si marca > 90 s o cambian sesión/zona/estación (su poll es de
+--                                    120 s: con 90 s cada poll escribe aunque llegue con jitter a los 119 s).
+-- Umbral de dispositivos = 2 min en el pulso de ME (no 5): el panel MOS cuenta equipos ME "en línea" con
+-- Ultima_Conexion < 5 min.
 -- minutos_activos NO se acumula por pulso (es greatest(previo, now - hora_ingreso)); se muestra en el panel y no
 -- entra en ningún cálculo de pago. Con el throttle puede quedar hasta 1 min atrás; el cierre 11pm lo recalcula.
 -- Aplicar con: node C:/Users/ISO/.sb/apply.cjs <este archivo>
@@ -247,7 +249,7 @@ CREATE OR REPLACE FUNCTION mos.estado_bloqueo_usuario(p jsonb DEFAULT '{}'::json
  SECURITY DEFINER
  SET search_path TO ''
 AS $function$
--- [1063] perf: throttle del heartbeat de dispositivo (2 min) cuando sesión/zona/estación no cambian. Bloqueo y respuesta idénticos.
+-- [1063] perf: throttle del heartbeat de dispositivo (90 s: el poll es de 120 s y siempre escribe) cuando sesión/zona/estación no cambian. Bloqueo y respuesta idénticos.
 declare
   v_nombre    text := btrim(coalesce(p->>'nombre',''));
   v_idp       text := btrim(coalesce(p->>'idPersonal',''));
@@ -307,8 +309,8 @@ begin
              ultima_zona     = case when coalesce(v_zona,'') <> '' then v_zona else ultima_zona end,
              ultima_estacion = case when coalesce(v_esta,'') <> '' then v_esta else ultima_estacion end
        where id_dispositivo = v_dev
-         -- [1063] throttle: marca de menos de 2 min y nada más que cambiar => no se reescribe (null-safe)
-         and not coalesce((ultima_conexion >= v_now - interval '2 minutes'
+         -- [1063] throttle: marca de menos de 90 s y nada más que cambiar => no se reescribe (null-safe)
+         and not coalesce((ultima_conexion >= v_now - interval '90 seconds'
               and (v_nombre = '' or ultima_sesion = v_nombre)
               and (coalesce(v_zona,'') = '' or ultima_zona = v_zona)
               and (coalesce(v_esta,'') = '' or ultima_estacion = v_esta)), false);

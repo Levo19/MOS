@@ -9,8 +9,13 @@ const OUT=require('path').join(__dirname,'/');
 //                                              con 5 min de throttle + pulso de 40 s la edad llegaría a ~5:40 y parpadearía)
 //   liquidaciones_dia.ultima_conexion: 1 min  (panel "live" < 5 min; nombre_zona_ocupado muestra HH24:MI)
 //   accesos_dispositivos (upsert)    : 1 min
+//   dispositivos en estado_bloqueo_usuario: 90 s (su poll es de 120 s)
 const UMB_DISP="interval '2 minutes'";
 const UMB_LIQ="interval '1 minute'";
+// estado_bloqueo_usuario: 90 s (QA A2). Si solo queda el poll de 120 s (ME en segundo plano / WH), con 2 min un
+// poll que llega a los 119,x s se omitiría y la marca llegaría a ~4:30 contra el corte "< 5 min" del panel.
+// Con 90 s el poll de 120 s SIEMPRE escribe (edad máxima ~2 min + jitter).
+const UMB_EBU="interval '90 seconds'";
 const FUNCS=[
   ['mos.registrar_ingreso_personal','jsonb'],
   ['mos.heartbeat_personal','jsonb'],
@@ -100,15 +105,15 @@ const PATCH={
  },
  'mos.estado_bloqueo_usuario'(s){
   const L='ebu';
-  s=tag(s,L,'perf: throttle del heartbeat de dispositivo (2 min) cuando sesión/zona/estación no cambian. Bloqueo y respuesta idénticos.');
+  s=tag(s,L,'perf: throttle del heartbeat de dispositivo (90 s: el poll es de 120 s y siempre escribe) cuando sesión/zona/estación no cambian. Bloqueo y respuesta idénticos.');
   s=rep(s,
 `             ultima_estacion = case when coalesce(v_esta,'') <> '' then v_esta else ultima_estacion end
        where id_dispositivo = v_dev;
 `,
 `             ultima_estacion = case when coalesce(v_esta,'') <> '' then v_esta else ultima_estacion end
        where id_dispositivo = v_dev
-         -- [1063] throttle: marca de menos de 2 min y nada más que cambiar => no se reescribe (null-safe)
-         and not coalesce((ultima_conexion >= v_now - ${UMB_DISP}
+         -- [1063] throttle: marca de menos de 90 s y nada más que cambiar => no se reescribe (null-safe)
+         and not coalesce((ultima_conexion >= v_now - ${UMB_EBU}
               and (v_nombre = '' or ultima_sesion = v_nombre)
               and (coalesce(v_zona,'') = '' or ultima_zona = v_zona)
               and (coalesce(v_esta,'') = '' or ultima_estacion = v_esta)), false);
@@ -139,8 +144,10 @@ const PATCH={
 --                                    solo si la fila ya está igual y su marca < 1 min; upsert de accesos idem 1 min.
 --   mos.heartbeat_personal         : liquidaciones_dia solo si marca > 1 min o estado_sesion cambiaría; dispositivos > 2 min.
 --                                    El retorno ok se conserva (si la fila existe y no se reescribió, ok=true).
---   mos.estado_bloqueo_usuario     : dispositivos solo si marca > 2 min o cambian sesión/zona/estación.
--- Umbral de dispositivos = 2 min (no 5): el panel MOS cuenta equipos ME "en línea" con Ultima_Conexion < 5 min.
+--   mos.estado_bloqueo_usuario     : dispositivos solo si marca > 90 s o cambian sesión/zona/estación (su poll es de
+--                                    120 s: con 90 s cada poll escribe aunque llegue con jitter a los 119 s).
+-- Umbral de dispositivos = 2 min en el pulso de ME (no 5): el panel MOS cuenta equipos ME "en línea" con
+-- Ultima_Conexion < 5 min.
 -- minutos_activos NO se acumula por pulso (es greatest(previo, now - hora_ingreso)); se muestra en el panel y no
 -- entra en ningún cálculo de pago. Con el throttle puede quedar hasta 1 min atrás; el cierre 11pm lo recalcula.
 -- Aplicar con: node C:/Users/ISO/.sb/apply.cjs <este archivo>

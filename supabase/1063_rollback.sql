@@ -1,4 +1,4 @@
--- 1063 ROLLBACK · restaura las 3 funciones a su versión viva previa (pg_get_functiondef, generado 2026-12-01 22:34 Lima).
+-- 1063 ROLLBACK · restaura las 3 funciones a su versión viva previa (pg_get_functiondef, generado 2026-12-01 22:45 Lima).
 -- Aplicar con: node C:/Users/ISO/.sb/apply.cjs <este archivo>
 set local lock_timeout = '5s';
 
