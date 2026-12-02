@@ -63,8 +63,9 @@ const ASSETS  = [
   './js/api.js?v=' + VERSION,
   './js/buzon.js?v=' + VERSION,
   // [755] Tailwind horneado: antes venía del CDN (que además ni offline servía).
-  // Mismo trato que app.js/api.js — el `?v=` DEBE coincidir con el de index.html.
-  './css/tw.css?v=' + VERSION,
+  // [perf sueltos] YA NO se lista aquí con ?v=VERSION: index.html lo pide con SU propio ?v= (p. ej. 2.43.808, solo
+  // cambia al regenerar el CSS) y el precache quedaba con otra URL => sin red, MOS sin CSS. Ahora lo precachea
+  // _assetsVersionadosDe() con la URL EXACTA que pide el HTML (igual que los demás ?v= propios: adhesivo, editor…).
   './manifest.json',
   './version.json',
   // [v2.43.149] Cachear módulos centralizados también — con cache-buster
@@ -81,17 +82,44 @@ const ASSETS  = [
 // sin esperar clic del usuario. El banner se mantiene visible (informa
 // al user que va a recargar) y el cliente reacciona a controllerchange
 // para hacer el reload suave.
+// [perf sueltos] Assets propios VERSIONADOS que las páginas piden (<script src> / <link href> relativos con ?v=):
+// se precachean con la URL EXACTA del HTML (mismo query) => el match offline acierta sin depender de que alguien
+// sincronice a mano el ?v= de sw.js con el de index.html. Si la página no baja (sin red), devuelve [] y el install
+// sigue con la lista fija de siempre.
+const PAGINAS_CON_ASSETS = ['./index.html', './liquidacion.html', './turno.html'];
+async function _assetsVersionadosDe(pagina) {
+  try {
+    const res = await fetch(new Request(pagina, { cache: 'no-store' }));
+    if (!res || !res.ok) return [];
+    const html = await res.text();
+    const out = [];
+    const re = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*"([^"]+)"/gi;
+    let m;
+    while ((m = re.exec(html))) {
+      const u = m[1];
+      if (/^(?:[a-z]+:|\/\/|\/|#)/i.test(u) || u.indexOf('?v=') === -1) continue;   // solo relativos propios con ?v=
+      const rel = u.startsWith('./') ? u : './' + u;
+      if (out.indexOf(rel) === -1) out.push(rel);
+    }
+    return out;
+  } catch (_) { return []; }
+}
+
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    const total = ASSETS.length;
+    const lista = ASSETS.slice();
+    for (const pag of PAGINAS_CON_ASSETS) {
+      for (const u of await _assetsVersionadosDe(pag)) { if (lista.indexOf(u) === -1) lista.push(u); }
+    }
+    const total = lista.length;
     let done = 0;
     async function _broadcast(payload) {
       const cs = await self.clients.matchAll({ includeUncontrolled: true, type: 'window' });
       cs.forEach(c => { try { c.postMessage(payload); } catch(_){} });
     }
     await _broadcast({ type: 'sw-install-progress', done: 0, total, version: VERSION });
-    for (const url of ASSETS) {
+    for (const url of lista) {
       try {
         await cache.add(new Request(url, { cache: 'no-store' }));
       } catch (err) { console.warn('[SW MOS] No se pudo cachear:', url, err); }
@@ -148,6 +176,13 @@ function _respFallback(msg) {
     statusText: 'Gateway Timeout',
     headers: { 'Content-Type': 'text/plain; charset=utf-8' }
   });
+}
+
+// [perf sueltos] Último recurso SIN RED: mismo path en NUESTRA caché aunque el ?v= difiera (solo se usa cuando la
+// red ya falló; con red siempre manda la URL exacta). Acotado a CACHE para no tomar entradas de otra app del origen.
+async function _matchMismoPath(req) {
+  try { if (new URL(req.url).pathname.endsWith('version.json')) return null; } catch (_) { return null; }   // version.json: nunca ignoreSearch
+  try { const c = await caches.open(CACHE); return (await c.match(req, { ignoreSearch: true })) || null; } catch (_) { return null; }
 }
 
 // Cachea en background sin bloquear la respuesta. Solo respuestas 200 'basic'.
@@ -220,7 +255,7 @@ self.addEventListener('fetch', e => {
         return res;
       }
 
-      // 2) Red lenta/caída → caché.
+      // 2) Red lenta/caída → caché, SOLO URL exacta (con red lenta jamás un app.js de otra versión bajo un HTML nuevo).
       const cached = await caches.match(e.request);
       if (cached) return cached;
 
@@ -232,6 +267,10 @@ self.addEventListener('fetch', e => {
         _putEnCache(e.request, netFull);
         return netFull;
       }
+
+      // 3b) La red falló DE VERDAD (no solo lenta) → mismo path con otro ?v= en nuestra caché (nunca version.json).
+      const mismo = await _matchMismoPath(e.request);
+      if (mismo) return mismo;
 
       // 4) Todo falló (offline real sin caché) → Response de fallback.
       //    Garantiza que respondWith NUNCA reciba undefined ni rechazo.
@@ -249,6 +288,8 @@ self.addEventListener('fetch', e => {
       _putEnCache(e.request, res);
       return res;
     }
+    const mismo = await _matchMismoPath(e.request);
+    if (mismo) return mismo;
     return _respFallback('Asset no disponible offline: ' + path);
   })());
 });
