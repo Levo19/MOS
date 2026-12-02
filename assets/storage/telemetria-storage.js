@@ -1,5 +1,6 @@
 /* ============================================================
- *  telemetria-storage.js   [v1.0.0 · 1066 · ALMACENAMIENTO FASE 2]
+ *  telemetria-storage.js   [v1.0.1 · 1066 · ALMACENAMIENTO FASE 2]
+ *  v1.0.1 (QA): estimate/persisted/persist con tope de 5 s y persist() pedido una sola vez por equipo y app.
  *  Telemetría del almacenamiento del navegador por equipo. Módulo COMÚN, sin dependencias,
  *  cargado por MOS, ME y WH vía <script src=".../MOS/assets/storage/telemetria-storage.js?v=...">.
  *
@@ -22,11 +23,14 @@
   'use strict';
   if (w.StorageTele && w.StorageTele.__v) return;
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.0.1';
   // Marca "ya reporté hoy" por app, con el prefijo de la propia app (así el desalojo de cada una la reconoce).
   var MARCA = { ME: 'mosexpress_stele_dia', WH: 'wh_stele_dia', MOS: 'mos_stele_dia' };
   // Clave del deviceId de cada app (fallback si la app no lo pasa y DeviceAuth no está).
   var DEV_KEY = { ME: 'mosexpress_deviceId', WH: 'wh_device_id', MOS: 'mos_device_id' };
+  // persist() se pide UNA sola vez por equipo y app (Firefox muestra un diálogo de permiso: no insistir cada día).
+  var MARCA_PERSIST = { ME: 'mosexpress_stele_persist', WH: 'wh_stele_persist', MOS: 'mos_stele_persist' };
+  var TOPE_MS = 5000;   // estimate/persisted/persist con tope: una promesa colgada no puede dejar enVuelo=true
   var CUOTA_MIN_MS = 10 * 60 * 1000;   // tope de reportes de cuota: 1 cada 10 min por sesión
   var cfg = null, enVuelo = false, cuotaPend = false, ultCuota = 0, reloj = null, falloSesion = 0;
 
@@ -44,6 +48,13 @@
     catch (_) { return new Date(Date.now() - 5 * 3600e3).toISOString().slice(0, 10); }
   }
   function lsGet(k) { try { return w.localStorage.getItem(k); } catch (_) { return null; } }
+  // Promesa con tope: si no responde en `ms`, resuelve con `def` (nunca rechaza).
+  function conTope(p, ms, def) {
+    return new Promise(function (res) {
+      var t = setTimeout(function () { res(def); }, ms);
+      Promise.resolve(p).then(function (v) { clearTimeout(t); res(v); }, function () { clearTimeout(t); res(def); });
+    });
+  }
 
   // Fecha (ms) de un elemento de cola, probando los campos que usan las colas de ME/WH. NaN si no se sabe.
   function tsItem(it) {
@@ -127,15 +138,23 @@
   function medir() {
     var st = w.navigator && w.navigator.storage, est = {}, pers = null;
     var pEst = Promise.resolve();
-    try { if (st && st.estimate) pEst = st.estimate().then(function (e) { est = e || {}; }, function () {}); } catch (_) {}
+    try { if (st && st.estimate) pEst = conTope(st.estimate(), TOPE_MS, null).then(function (e) { est = e || {}; }); } catch (_) {}
     var pPer = Promise.resolve();
     try {
       if (st && st.persisted) {
-        pPer = st.persisted().then(function (p) {
+        pPer = conTope(st.persisted(), TOPE_MS, null).then(function (p) {
+          if (p == null) return;
           if (p || !st.persist) { pers = !!p; return; }
-          // Pedir almacenamiento persistente (el navegador decide; no muestra nada en Chrome/Safari).
-          return st.persist().then(function (q) { pers = !!q; }, function () { pers = false; });
-        }, function () {});
+          pers = false;
+          // Pedir almacenamiento persistente una sola vez por equipo (Chrome/Safari deciden sin diálogo; Firefox
+          // pregunta y la promesa puede quedar esperando: tope de 5 s y no se vuelve a pedir).
+          var mk = cfg && MARCA_PERSIST[cfg.app];
+          if (!mk || lsGet(mk)) return;
+          try { w.localStorage.setItem(mk, String(Date.now())); } catch (_) {}
+          var req;
+          try { req = st.persist(); } catch (_) { return; }
+          return conTope(req, TOPE_MS, null).then(function (q) { if (q != null) pers = !!q; });
+        });
       }
     } catch (_) {}
     return Promise.all([pEst, pPer]).then(function () {
