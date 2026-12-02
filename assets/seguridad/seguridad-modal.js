@@ -375,6 +375,7 @@
     existing.innerHTML = '📨 <span>' + count + ' solicitud' + (count > 1 ? 'es' : '') + '</span>';
   }
   var _badgeRefreshFn = null;
+  var _badgeBusy = false, _badgeBusyTs = 0, _badgeVisOn = false;   // [perf D4]
   // Re-conteo inmediato del badge (tras aprobar/rechazar → la burbuja se limpia al instante, sin esperar el poll).
   function _refrescarBadge() { if (_badgeRefreshFn) { try { _badgeRefreshFn(); } catch(_){} } }
   function arrancarBadgeAlertas() {
@@ -382,7 +383,9 @@
     _injectCss();
     var refresh = function() {
       if (document.hidden) return;   // [perf] no consulta con la pestaña oculta
+      if (_badgeBusy && Date.now() - _badgeBusyTs < 60000) return;   // [perf D4] guarda en vuelo (tope 60 s)
       if (!(window.DeviceAuth && typeof DeviceAuth.rpc === 'function')) return;
+      _badgeBusy = true; _badgeBusyTs = Date.now();
       // [511] Buzón unificado: accesos UUID pendientes + solicitudes de extensión de horario.
       Promise.all([
         DeviceAuth.rpc('listar_dispositivos', {}).then(function(r){ return (r && r.data) ? (Array.isArray(r.data) ? r.data : (r.data.data || [])) : []; }).catch(function(){ return []; }),
@@ -391,11 +394,13 @@
         var disps = res[0], exts = res[1];
         _alertasState.extensiones = exts;
         _actualizarBadgeDOM(_contarPendientes(disps) + exts.length, {});   // background: suena si subió
-      }).catch(function(){});
+        _badgeBusy = false;
+      }).catch(function(){ _badgeBusy = false; });
     };
     _badgeRefreshFn = refresh;
     refresh();
-    _badgeTimer = setInterval(refresh, 30000);   // [dueño 2026-07-16] 60s→30s: detecta solicitudes nuevas más rápido
+    _badgeTimer = setInterval(refresh, 90000);   // [perf D4] 30s→90s (badge en toda pestaña); al volver a visible y tras aprobar/rechazar se re-cuenta al instante
+    if (!_badgeVisOn) { _badgeVisOn = true; document.addEventListener('visibilitychange', function() { if (!document.hidden && _badgeRefreshFn) { try { _badgeRefreshFn(); } catch(_){} } }); }
   }
 
   // ════════════════════════════════════════════════════════════

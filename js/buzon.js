@@ -121,12 +121,14 @@
     var f=document.createElement('button'); f.id='bz-fab'; f.className='bz-fab'; f.type='button';
     f.innerHTML='<span class="i">📮</span> '+(esMaster()?'Buzón':'Reportar')+'<span class="bdg" id="bz-bdg"></span>';
     document.body.appendChild(f); _bzApplyPos(f); _bzDraggable(f);   // movible + toque = abrir
-    poll(); if(_badgeT)clearInterval(_badgeT); _badgeT=setInterval(poll,45000);
+    poll(); if(_badgeT)clearInterval(_badgeT); _badgeT=setInterval(function(){ if(!document.hidden)poll(); },45000);   // [perf D2] sin consulta con pestaña oculta (al volver: poll abajo)
     document.addEventListener('visibilitychange',function(){ if(!document.hidden)poll(); });
   }
-  function poll(){ api('buzonBadge',{esMaster:esMaster(),autorNombre:nombre()}).then(function(r){
+  var _bzBusy=false, _bzBusyTs=0;   // [perf D2] guarda en vuelo (tope 60 s)
+  function poll(){ if(_bzBusy && Date.now()-_bzBusyTs<60000)return; _bzBusy=true; _bzBusyTs=Date.now();
+    api('buzonBadge',{esMaster:esMaster(),autorNombre:nombre()}).then(function(r){ _bzBusy=false;
     var n=(r&&(r.data||r)&&((r.data||r).n))||0; var b=document.getElementById('bz-bdg'); if(!b)return;
-    b.textContent=n>99?'99+':n; b.className='bdg'+(n>0?' on':''); }).catch(function(){}); }
+    b.textContent=n>99?'99+':n; b.className='bdg'+(n>0?' on':''); }).catch(function(){ _bzBusy=false; }); }
   B.refrescarBadge=poll;
 
   /* ── overlay base ── */
