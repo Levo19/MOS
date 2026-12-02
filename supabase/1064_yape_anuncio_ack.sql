@@ -6,16 +6,22 @@
 --
 -- Diseño (compatible con ME viejos que nunca mandan ack):
 --   * p.ack_mode = true  -> entrega los Yapes con  not anunciado AND (entregado_ts is null OR entregado_ts < now()-45 s)
---                           AND entregas < 3; marca entregado_ts = now(), entregado_a = p.deviceId, entregas + 1.
+--                           AND entregas < 3; marca entregado_ts = now(), entregado_a = p.deviceId, entregas + 1
+--                           (NO suma si se re-entrega al MISMO deviceId: ese equipo aún lo tenía en su cola de voz
+--                           o su voz falló; el tope solo cuenta equipos distintos / entregas perdidas).
 --                           NO marca anunciado. Responde data.ack = true (el cliente solo manda ok si lo ve).
 --                           Concurrencia: FOR UPDATE SKIP LOCKED + re-chequeo del predicado en el UPDATE (EvalPlanQual)
 --                           -> dos equipos nunca reciben el mismo Yape dentro de la ventana de 45 s.
 --   * mos.yape_anuncio_ok(p {ids:[...]}) -> anunciado = true (tras hablar). Wrapper me.* con el mismo patrón.
---   * sin ack_mode       -> idéntico al actual (marca anunciado al entregar). ÚNICO agregado: no entrega un Yape que
---                           un equipo nuevo recibió en modo ack hace < 45 s (entregado_ts reciente). Mientras no haya
---                           equipos con ack el predicado es vacuo (entregado_ts siempre null) => mismo resultado.
+--   * sin ack_mode       -> igual al actual (marca anunciado al entregar). Agregados: (a) no entrega un Yape que un
+--                           equipo nuevo recibió en modo ack hace < 45 s (entregado_ts reciente; vacuo sin equipos ack);
+--                           (b) el UPDATE re-chequea not anunciado + ventana de 45 s y la respuesta sale de su RETURNING:
+--                           solo se devuelve lo que ESTA llamada marcó (cierra la carrera 2.8.360/2.8.361 y la de dos
+--                           2.8.360 simultáneos). En secuencia el retorno es idéntico al vivo.
 --   * Tope de 3 entregas sin ok (1 + 2 re-entregas): si un equipo no puede hablar (voz bloqueada), el Yape no se
 --     repite cada 45 s durante 30 min.
+--   * Ventana de 30 min: se mide desde ts_notificacion y NO se extiende con las re-entregas (decisión QA BAJO-5): un
+--     Yape que sigue sin ok a los 30 min de llegado deja de entregarse aunque le queden entregas.
 --
 -- Índice ix_yapes_no_anunciado (ts_notificacion) WHERE NOT anunciado: sigue sirviendo a ambos modos (mismo predicado
 -- parcial + rango por ts_notificacion; entregado_ts/entregas se filtran en heap sobre un puñado de filas).
@@ -65,7 +71,8 @@ begin
        for update skip locked
     ), ent as (
       update mos.yapes_entrantes u
-         set entregado_ts = now(), entregado_a = v_dev, entregas = u.entregas + 1
+         set entregado_ts = now(), entregado_a = v_dev,
+             entregas = u.entregas + case when v_dev is not null and u.entregado_a = v_dev then 0 else 1 end
        where u.id in (select id from cand)
          and not u.anunciado
          and (u.entregado_ts is null or u.entregado_ts < now() - interval '45 seconds')
@@ -87,8 +94,7 @@ begin
   end if;
 
   with pend as (
-    select id, monto, pagador, estado, id_venta, raw,
-           to_char(ts_notificacion at time zone 'America/Lima','HH24:MI') hora
+    select id
       from mos.yapes_entrantes
      where not anunciado
        and ts_notificacion > now() - interval '30 minutes'
@@ -97,7 +103,12 @@ begin
      order by ts_notificacion
      limit 20
   ), marca as (
-    update mos.yapes_entrantes set anunciado = true where id in (select id from pend) returning id
+    update mos.yapes_entrantes m set anunciado = true
+     where m.id in (select id from pend)
+       and not m.anunciado
+       and (m.entregado_ts is null or m.entregado_ts < now() - interval '45 seconds')
+    returning m.id, m.monto, m.pagador, m.estado, m.id_venta,
+              to_char(m.ts_notificacion at time zone 'America/Lima','HH24:MI') hora
   )
   select coalesce(jsonb_agg(jsonb_build_object(
            'id', id, 'monto', monto, 'pagador', coalesce(pagador,''), 'hora', hora,
@@ -108,7 +119,7 @@ begin
                                    then ' con ' || to_char(round((monto - trunc(monto)) * 100), 'FM90') else '' end ||
                               case when coalesce(pagador,'') <> '' then ' de ' || pagador else '' end end
          ) order by id), '[]'::jsonb) into v_out
-    from pend, (select count(*) from marca) _;
+    from marca;
   return jsonb_build_object('ok',true,'data', jsonb_build_object('yapes', v_out));
 end $function$;
 

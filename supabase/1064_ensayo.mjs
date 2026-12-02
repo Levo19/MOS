@@ -175,6 +175,22 @@ try {
   ok(JSON.stringify(mios(r).map(y => y.id)) === JSON.stringify([Y2, Y3]), 'ok parcial: solo Y2,Y3 vuelven', mios(r).map(y => y.id));
   await q('rollback to savepoint s_fwd');
 
+  // ── 3b) re-entrega al MISMO equipo no consume el tope (QA MEDIO-2) ──
+  console.log('\n[3b] re-entrega al mismo deviceId no suma entregas');
+  await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
+  for (let k = 0; k < 4; k++) {
+    await atrasar(46);
+    r = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
+  }
+  ok(mios(r).length === 3 && mios(r).every(y => y.entrega === 1), 'A recibe 5 veces seguidas: entrega sigue en 1 (no agota el tope)', mios(r).map(y => [y.id, y.entrega]));
+  await atrasar(46);
+  r = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_B });
+  ok(mios(r).length === 3 && mios(r).every(y => y.entrega === 2), 'luego B: entrega=2 (equipo distinto sí suma)', mios(r).map(y => [y.id, y.entrega]));
+  await atrasar(46);
+  r = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true });
+  ok(mios(r).length === 3 && mios(r).every(y => y.entrega === 3), 'sin deviceId: siempre suma (entrega=3)', mios(r).map(y => [y.id, y.entrega]));
+  await q('rollback to savepoint s_fwd');
+
   // ── 4) dos equipos ──
   console.log('\n[4] dos equipos (A y B) con ack_mode');
   const rA4 = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
@@ -201,6 +217,8 @@ try {
   const src = (await q(`select prosrc from pg_proc where oid = 'mos.yape_pendientes_anuncio(jsonb)'::regprocedure`))[0].prosrc;
   ok(/for update skip locked/.test(src) && /where u\.id in \(select id from cand\)\s+and not u\.anunciado\s+and \(u\.entregado_ts is null or u\.entregado_ts < now\(\) - interval '45 seconds'\)/.test(src),
      'UPDATE re-chequea el predicado (EvalPlanQual descarta la fila que otro equipo entregó entre tanto)');
+  ok(/where m\.id in \(select id from pend\)\s+and not m\.anunciado\s+and \(m\.entregado_ts is null or m\.entregado_ts < now\(\) - interval '45 seconds'\)\s+returning m\.id/.test(src) && /from marca;/.test(src),
+     'modo viejo: UPDATE re-chequea not anunciado + ventana 45 s y responde desde RETURNING (QA BAJO-1b)');
   await q('rollback to savepoint s_fwd');
 
   // ── 5) auth, entrada hostil, grants ──
