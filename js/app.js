@@ -3056,7 +3056,11 @@ const MOS = (() => {
         _prodDelta ? Promise.resolve(_prodDelta) : _getProductosCompartido(),
         API.get('getEquivalencias', { activo: '1' }).catch(() => [])
       ]);
-      if (!_prodDelta && Array.isArray(freshProd)) { try { _catDeltaSetTs(API.catalogoFullServerTs && API.catalogoFullServerTs()); } catch(_){} }
+      let _nuevoDts = null;
+      if (Array.isArray(freshProd)) {
+        _nuevoDts = _prodDelta ? _catDeltaPend : (API.catalogoFullServerTs && API.catalogoFullServerTs());
+        if (!_prodDelta) { _catFullMarcar(); _catStaleOk(); }
+      } else { _catStaleFalla(); }
       // [FIX 500x BUG-1] freshProd null = hipo transitorio de Supabase (_conFallbackMOS ya NO cae a GAS y
       // devuelve null tras 3 reintentos). NO clobbear el catálogo con [] ni persistir cache vacío: conservar
       // lo cargado. Solo actualizar si vino un array real.
@@ -3070,7 +3074,7 @@ const MOS = (() => {
         const changed = JSON.stringify(productos) !== JSON.stringify(S.productos);
         S.productos = productos;
         S.equivMap  = equivMap;
-        _catSaveCache({ productos, equivMap });
+        _catPersistir({ productos, equivMap }, _nuevoDts);
         // [v2.43.604 PERF] renderCatalogo escribe ~cientos de KB al DOM (aun con cap).
         // Si NO estás mirando el catálogo (llamado lazy desde Compras/Proveedores),
         // NO tiene sentido pagar ese render de fondo → solo se re-pinta al entrar.
@@ -3079,6 +3083,7 @@ const MOS = (() => {
         populateCatFiltro(); if (S.view === 'catalogo') renderCatalogo();   // re-pinta lo existente, sin borrar
       }
     } catch(e) {
+      _catStaleFalla();
       if (!cached && !(S.productos && S.productos.length)) {
         const el = $('listCatalogo');
         if (el) el.innerHTML = `<p class="text-red-400 text-sm text-center py-8">${e.message}</p>`;
@@ -3127,14 +3132,46 @@ const MOS = (() => {
     try { localStorage.setItem(_CAT_DELTA_TS_KEY, _catDeltaTs); } catch(_){}
   }
 
+  // [perf D5 · QA] Full forzado cada 6 h (ignora dts): corrige cualquier campo que un delta pudiera haber dejado viejo.
+  const _CAT_FULL_TS_KEY = 'MOS_CAT_FULL_TS', _CAT_FULL_MAX_MS = 6 * 3600 * 1000;
+  let _catDeltaPend = null;   // serverTs del delta ya fusionado, pendiente de persistir DESPUÉS de guardar el merge
+  function _catFullVencido() {
+    try { const t = Number(localStorage.getItem(_CAT_FULL_TS_KEY) || 0); return !t || Date.now() - t > _CAT_FULL_MAX_MS; } catch(_) { return true; }
+  }
+  function _catFullMarcar() { try { localStorage.setItem(_CAT_FULL_TS_KEY, String(Date.now())); } catch(_){} }
+  // Guarda el caché con SU baseline y recién después mueve el baseline persistido.
+  function _catPersistir(data, dts) {
+    _catSaveCache(data, dts || _catDeltaTs);
+    if (dts) _catDeltaSetTs(dts);
+  }
+  // [perf D5 · QA] Caché sembrado sin confirmar: chip visible hasta que un delta o un full tenga éxito.
+  function _catStaleOk() {
+    S._catStale = false;
+    try { const c = document.getElementById('catStaleChip'); if (c) c.remove(); } catch(_){}
+  }
+  function _catStaleFalla() {
+    if (!S._catStale) return;
+    try {
+      if (document.getElementById('catStaleChip') || !document.body) return;
+      const c = document.createElement('div');
+      c.id = 'catStaleChip';
+      c.textContent = '⚠ Catálogo sin confirmar';
+      c.title = 'No se pudo comprobar con el servidor; se muestran los últimos datos guardados. Se reintenta solo.';
+      c.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:9000;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;background:#422006;border:1px solid #a16207;color:#fcd34d;pointer-events:none';
+      document.body.appendChild(c);
+    } catch(_){}
+  }
+
   // [perf D5] Intenta traer SOLO lo que cambió desde el baseline. Devuelve el array fusionado o null (→ el caller
   // hace el full de siempre). Si la memoria está vacía, siembra S.productos desde el caché con corte válido
   // (caché ≤24h con su baseline 'dts'): evita bajar productos_master_rls (~5.8 MB) en cada pestaña nueva.
   async function _catIntentarDelta() {
     try {
+      _catDeltaPend = null;
+      if (_catFullVencido()) return null;   // full forzado cada 6 h
       if (!(Array.isArray(S.productos) && S.productos.length)) {
         const sem = _catCacheConCorte();
-        if (sem) { S.productos = sem.productos; S.equivMap = sem.equivMap || {}; _catDeltaTs = String(sem.dts); }
+        if (sem) { S.productos = sem.productos; S.equivMap = sem.equivMap || {}; _catDeltaTs = String(sem.dts); S._catStale = true; }
       }
       if (!(_catDeltaTs && Array.isArray(S.productos) && S.productos.length)) return null;
       const d = await API.get('getProductosDelta', { desde: _catDeltaTs });
@@ -3154,7 +3191,8 @@ const MOS = (() => {
           return pr;
         });
       Object.keys(updMap).forEach(id => { if (!usados.has(id)) merged.push(updMap[id]); });
-      _catDeltaSetTs(d.serverTs);
+      _catDeltaPend = String(d.serverTs);   // se persiste después de guardar el merge (_catPersistir)
+      _catStaleOk();
       return merged;
     } catch(_) { return null; }   // cualquier error → full de siempre
   }
@@ -3174,9 +3212,10 @@ const MOS = (() => {
       ]);
       // [FIX 500x BUG-1] refresh silencioso: si freshProd es null (hipo transitorio), NO recomputar el diff
       // (marcaría TODO como removed y clobbearía el catálogo). Salir sin tocar nada.
-      if (!Array.isArray(freshProd)) return;
-      // [784] Tras un FULL exitoso, sembrar el baseline con el reloj del SERVER (no del cliente).
-      if (!productosDelta) { try { _catDeltaSetTs(API.catalogoFullServerTs && API.catalogoFullServerTs()); } catch(_){} }
+      if (!Array.isArray(freshProd)) { _catStaleFalla(); return; }
+      // [784] Baseline = reloj del SERVER (delta: el del merge; full: el del full). Se persiste DESPUÉS de guardar el caché.
+      const _nuevoDts = productosDelta ? _catDeltaPend : (API.catalogoFullServerTs && API.catalogoFullServerTs());
+      if (!productosDelta) { _catFullMarcar(); _catStaleOk(); }
       const productos = freshProd;
 
       const equivMap = {};
@@ -3202,11 +3241,6 @@ const MOS = (() => {
             || String(prev.estado)      !== String(p.estado);
       });
 
-      const esPrimeraVez = !S.productos || S.productos.length === 0;
-      const sinCambios = added.length === 0 && removed.length === 0 && changed.length === 0
-                      && JSON.stringify(equivMap) === JSON.stringify(S.equivMap);
-      if (sinCambios) return;
-
       // [v2.41.95] Proteger productos con toggle en flight o recientemente
       // togglados: el refresh silencioso NO debe sobrescribir su estado local
       // (race con el POST → Sheets aún devuelve estado viejo en lecturas).
@@ -3221,9 +3255,20 @@ const MOS = (() => {
         }
         return p;
       });
+      const esPrimeraVez = !S.productos || S.productos.length === 0;
+      const sinCambios = added.length === 0 && removed.length === 0 && changed.length === 0
+                      && JSON.stringify(equivMap) === JSON.stringify(S.equivMap);
+      // [perf D5 · QA] Con delta/full el merge se aplica y se guarda SIEMPRE (campos como tramos, categoría o
+      // códigos no están en el diff): solo se salta el re-render.
+      if (sinCambios) {
+        if (_nuevoDts) { S.productos = productosProtegidos; S.equivMap = equivMap; _catPersistir({ productos: productosProtegidos, equivMap }, _nuevoDts); }
+        return;
+      }
+
+
       S.productos = productosProtegidos;
       S.equivMap  = equivMap;
-      _catSaveCache({ productos: productosProtegidos, equivMap });
+      _catPersistir({ productos: productosProtegidos, equivMap }, _nuevoDts);
 
       // KPI dashboard
       const kpiProd = $('dashTotalProductos');
@@ -3342,6 +3387,7 @@ const MOS = (() => {
       }
 
     } catch(e) {
+      _catStaleFalla();
       console.warn('[CatRefresh]', e.message);
     } finally {
       iconBusy('catalogo', false);
@@ -3613,9 +3659,9 @@ const MOS = (() => {
       return obj.data;
     } catch { return null; }
   }
-  function _catSaveCache(data) {
+  function _catSaveCache(data, dts) {
     // [perf D5] 'dts' = baseline delta con el que se guardó este caché (permite arrancar caché+delta).
-    try { localStorage.setItem(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: _catDeltaTs || null, data })); } catch {}
+    try { localStorage.setItem(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: dts || _catDeltaTs || null, data })); } catch {}
   }
   // [perf D5] Caché con corte válido para delta: ≤24h y con baseline propio. (Los tombstones del server no se purgan.)
   function _catCacheConCorte() {
