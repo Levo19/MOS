@@ -698,6 +698,7 @@ const MOS = (() => {
       _applySession();
       _refreshAuditCtx();
       _registrarSesionDispositivo();   // [637] sella "quién estuvo aquí" en el dispositivo
+      _storageTeleIniciar();           // [1066] telemetría de almacenamiento (1/día)
       const overlay = $('loginOverlay');
       if (overlay) overlay.classList.add('hidden');
       nav('dashboard');
@@ -941,6 +942,7 @@ const MOS = (() => {
         _saveSession(S.session);
         _applySession();
         _registrarSesionDispositivo();   // [637] sella "quién estuvo aquí" en el dispositivo
+        _storageTeleIniciar();           // [1066] telemetría de almacenamiento (1/día)
         // [v2.43.133 FIX] Revelar botones admin del sistema seguridad inmediatamente al login
         try {
           var _rolN = String(res.rol || '').toUpperCase();
@@ -24419,6 +24421,12 @@ const MOS = (() => {
         }
       }
     });
+    // [1066] Equipos y almacenamiento: al abrir (si el dato tiene > 1 min) y cada 5 min solo con Infra visible.
+    if (!_stoEq.vetado && Date.now() - _stoEq.ts > 60000) _stoEqCargar();
+    if (!_stoEq.vetado && !_intervalStoEq) _intervalStoEq = MosVis.poll(() => {
+      if (S.view !== 'config' || S.cfgTab !== 'infra' || document.hidden) return;
+      return _stoEqCargar();
+    }, 5 * 60 * 1000);
     if (_intervalInfra) return;
     _intervalInfra = MosVis.poll(async () => {   // [perf D1] pausa oculta + guarda en vuelo + backoff
       if (S.view !== 'config' || S.cfgTab !== 'infra' || document.hidden) return;
@@ -24455,6 +24463,7 @@ const MOS = (() => {
     if (_intervalInfra) { clearInterval(_intervalInfra); _intervalInfra = null; }
     if (_intervalInfraPrinters) { clearInterval(_intervalInfraPrinters); _intervalInfraPrinters = null; }
     if (_intervalInfraRender) { clearInterval(_intervalInfraRender); _intervalInfraRender = null; }
+    if (_intervalStoEq) { clearInterval(_intervalStoEq); _intervalStoEq = null; }   // [1066]
   }
 
   // Auto-refresh Personal cada 30s (Ultima_Conexion + dispositivos para online ME)
@@ -25481,6 +25490,95 @@ const MOS = (() => {
     </details>`;
   }
 
+  // ── [1066 · ALMACENAMIENTO FASE 2] Equipos y almacenamiento ──
+  // Último reporte de cada equipo (telemetria-storage.js en ME/WH/MOS → mos.reportar_storage) con el semáforo que
+  // calcula mos.storage_equipos: rojo = localStorage > 4 MB, cuota llena en 24 h o cola con > 2 h; amarillo =
+  // localStorage > 3 MB o cola pendiente. Se consulta al abrir Infra y cada 5 min SOLO con la vista abierta
+  // (MosVis: pausa con la pestaña oculta). renderInfra repinta desde este caché, sin pedir nada a la base.
+  const _stoEq = { data: null, ts: 0, cargando: false, error: '', vetado: false };
+  let _intervalStoEq = null;
+  async function _stoEqCargar() {
+    if (_stoEq.cargando || _stoEq.vetado) return;
+    _stoEq.cargando = true;
+    try {
+      const usuario = (S.session && (S.session.nombre || S.session.idPersonal)) || '';
+      const j = await API.rpcMos('storage_equipos', { usuario });
+      if (j && j.ok === true && Array.isArray(j.data)) { _stoEq.data = j.data; _stoEq.error = ''; }
+      else _stoEq.error = (j && j.error) || 'SIN_RESPUESTA';
+      // [1066 QA] sin permiso (no es MASTER/ADMIN o token sin claim MOS): no se insiste en esta sesión.
+      if (_stoEq.error === 'ROL_NO_AUTORIZADO' || _stoEq.error === 'NO_AUTORIZADO') {
+        _stoEq.vetado = true;
+        if (_intervalStoEq) { clearInterval(_intervalStoEq); _intervalStoEq = null; }
+      }
+    } catch (_) { _stoEq.error = 'SIN_CONEXION'; }
+    finally { _stoEq.cargando = false; _stoEq.ts = Date.now(); }
+    if (S.view === 'config' && S.cfgTab === 'infra') { try { renderInfra(); } catch (_) {} }
+  }
+  function stoEqRefrescar() { _stoEq.ts = 0; _stoEqCargar(); try { renderInfra(); } catch (_) {} }
+  function _stoMB(c) { return (c == null || !isFinite(c)) ? '—' : (Number(c) / 1048576).toFixed(2) + ' MB'; }
+  function _stoHace(iso) {
+    const t = Date.parse(iso || '');
+    if (!isFinite(t)) return '—';
+    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+    if (m < 60) return 'hace ' + m + ' min';
+    if (m < 48 * 60) return 'hace ' + Math.round(m / 60) + ' h';
+    return 'hace ' + Math.round(m / 1440) + ' d';
+  }
+  const _STO_MOTIVO = {
+    LS_MAYOR_4MB: 'localStorage > 4 MB', CUOTA_24H: 'cuota llena en 24 h', COLA_MAS_2H: 'cola con más de 2 h',
+    LS_MAYOR_3MB: 'localStorage > 3 MB', COLA_PENDIENTE: 'cola pendiente'
+  };
+  const _STO_COLOR = { rojo: '#ef4444', amarillo: '#f5b849', verde: '#10b981' };
+  function _cfgStorage() {
+    if (_stoEq.error === 'ROL_NO_AUTORIZADO' || _stoEq.error === 'NO_AUTORIZADO') return '';   // solo MASTER/ADMIN
+    const esc = _vozEsc;
+    const filas = (_stoEq.data || []).filter(r => !_cfgQ || (String(r.nombre || '') + ' ' + String(r.usuario || '') + ' ' + String(r.deviceId || '')).toLowerCase().includes(_cfgQ));
+    const nR = filas.filter(r => r.semaforo === 'rojo').length, nA = filas.filter(r => r.semaforo === 'amarillo').length;
+    let cuerpo;
+    if (_stoEq.data == null) {
+      cuerpo = `<div class="pmeta" style="padding:8px 2px">${_stoEq.cargando || !_stoEq.error ? 'Consultando…' : 'No se pudo consultar (' + esc(_stoEq.error) + ').'}</div>`;
+    } else if (!filas.length) {
+      cuerpo = `<div class="pmeta" style="padding:8px 2px">Aún no hay reportes. Cada equipo informa 1 vez al día al iniciar sesión.</div>`;
+    } else {
+      const th = 'text-align:left;padding:7px 8px;font-size:10.5px;font-weight:750;color:#5f7290;border-bottom:1px solid #26375a;white-space:nowrap';
+      const td = 'padding:8px;border-bottom:1px solid rgba(38,55,90,.55);vertical-align:top;font-size:12px;color:#c8d6ea';
+      const rows = filas.map(r => {
+        const col = _STO_COLOR[r.semaforo] || '#64748b';
+        const mot = (r.motivos || []).map(m => _STO_MOTIVO[m] || m).join(' · ');
+        const pct = Math.min(100, Math.round((Number(r.lsTotal) || 0) / (5 * 1048576) * 100));
+        const top = (r.top || []).slice(0, 3).map(t => `<div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px" title="${esc(t.k)}">${esc(t.k)} <span style="color:#5f7290">${_stoMB(t.c)}</span></div>`).join('');
+        const c = r.colas || {};
+        const colas = [['ventas', c.pending_sales], ['cobros', c.cola_cobros], ['WH', c.wh_queue]].filter(x => Number(x[1]) > 0).map(x => `${x[0]} ${x[1]}`).join(' · ');
+        const est = (r.usage != null && r.quota) ? `${_stoMB(r.usage)} de ${(Number(r.quota) / 1073741824).toFixed(1)} GB` : '—';
+        return `<tr>
+          <td style="${td}"><span title="${esc(r.semaforo)}" style="display:inline-block;width:11px;height:11px;border-radius:50%;background:${col};box-shadow:0 0 8px ${col}"></span></td>
+          <td style="${td}"><div style="font-weight:750;color:#eaf1fb">${esc(r.nombre || ('Equipo ' + String(r.deviceId || '').slice(0, 6)))} ${_appBadge(r.app)}</div>
+            <div class="pmeta">${r.usuario ? '👤 ' + esc(r.usuario) + ' · ' : ''}v${esc(r.version || '?')}${r.persist === false ? ' · sin persistente' : ''}</div>
+            ${mot ? `<div style="font-size:11px;color:${col};margin-top:2px">${esc(mot)}</div>` : ''}</td>
+          <td style="${td};white-space:nowrap"><div style="font-weight:750">${_stoMB(r.lsTotal)}</div>
+            <div style="height:5px;width:90px;border-radius:3px;background:#1a2942;margin:4px 0"><div style="height:5px;width:${pct}%;border-radius:3px;background:${col}"></div></div>
+            <div class="pmeta">IDB+caché: ${est}</div></td>
+          <td style="${td}">${top || '<span class="pmeta">—</span>'}</td>
+          <td style="${td};white-space:nowrap">${colas ? `<span style="color:${r.motivos && r.motivos.indexOf('COLA_MAS_2H') >= 0 ? '#ef4444' : '#f5b849'}">${colas}</span>` : '<span class="pmeta">vacías</span>'}</td>
+          <td style="${td};white-space:nowrap">${_stoHace(r.ts)}${r.ultimoCuotaTs ? `<div style="font-size:11px;color:#f87171">cuota ${_stoHace(r.ultimoCuotaTs)}</div>` : ''}</td>
+        </tr>`;
+      }).join('');
+      cuerpo = `<div data-sto-scroll style="overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:10px">
+        <table style="width:100%;min-width:640px;border-collapse:collapse">
+          <thead><tr><th style="${th}"></th><th style="${th}">Equipo</th><th style="${th}">localStorage</th><th style="${th}">Claves más pesadas</th><th style="${th}">Colas</th><th style="${th}">Último reporte</th></tr></thead>
+          <tbody>${rows}</tbody></table></div>`;
+    }
+    const resumen = nR || nA ? `${nR ? nR + ' en rojo' : ''}${nR && nA ? ' · ' : ''}${nA ? nA + ' en amarillo' : ''}` : (filas.length ? filas.length + ' equipos' : '');
+    return `<details class="arch" ${_cfgIsOpen('stoEq', nR > 0) ? 'open' : ''} ontoggle="MOS._cfgDetToggle('stoEq',this.open)">
+      <summary>💾 Equipos y almacenamiento <span class="muted" style="font-weight:400">· origen compartido MOS/ME/WH (~5 MB)</span> <span class="cnt" style="${nR ? 'color:#ef4444' : ''}">${resumen} ▾</span></summary>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px">
+        <span class="pmeta" style="flex:1;min-width:160px">${_stoEq.ts ? 'Consultado ' + _stoHace(new Date(_stoEq.ts).toISOString()) : ''} · se actualiza cada 5 min con esta vista abierta</span>
+        <span class="act ghost" onclick="MOS.stoEqRefrescar()">↻ Actualizar</span>
+      </div>
+      ${cuerpo}
+    </details>`;
+  }
+
   // ── [Mensajes de voz 1026] admin/master escribe → el equipo del trabajador LO LEE en voz alta (TTS). ──
   function _cfgVoz() {
     return `<div style="margin:10px 0;padding:14px;border-radius:14px;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff">
@@ -25591,6 +25689,9 @@ const MOS = (() => {
     const zonasHTML = zonas.length
       ? _cfgEyebrow('B', 'Zonas · estaciones · impresoras · equipos') + zonas.map(z => _cfgZona(z, estaciones, impresoras)).join('')
       : '';
+    // [1066 QA] el repintado de 10 s reemplaza la tabla de almacenamiento: conservar su scroll horizontal (celular).
+    let _stoScroll = 0;
+    try { const _sc = cont.querySelector('[data-sto-scroll]'); if (_sc) _stoScroll = _sc.scrollLeft; } catch (_) {}
     cont.innerHTML =
       _cfgCmdBar() +
       _cfgVoz() +
@@ -25602,7 +25703,9 @@ const MOS = (() => {
       _cfgSinZona() +
       `<span class="addln" style="margin-top:14px;padding:13px;font-size:12px" onclick="MOS.abrirModalZona(null)">🏬 + agregar nueva zona</span>` +
       _cfgLife() +
+      _cfgStorage() +   // [1066] equipos y almacenamiento
       _cfgArch();
+    if (_stoScroll) { try { const _sc = cont.querySelector('[data-sto-scroll]'); if (_sc) _sc.scrollLeft = _stoScroll; } catch (_) {} }
     _dispActualizarMapa();
     // [636 · háptico] tap en cards de dispositivo / botoneras / toggles → vibración suave
     // (Android; iOS la ignora sin romper). Un solo listener delegado, pasivo.
@@ -28584,6 +28687,21 @@ const MOS = (() => {
   // Cuenta dispositivos online (ACTIVO + actividad <5 min) en una estación
   function _dispOnlineEnEstacion(idEstacion) {
     return _dispEnEstacion(idEstacion).filter(_dispEnLinea).length;
+  }
+
+  // [1066 · ALMACENAMIENTO FASE 2] Telemetría del almacenamiento del navegador (módulo común
+  // assets/storage/telemetria-storage.js). 1 reporte al día + uno extra cuando _lsSetCritico se queda sin
+  // espacio. Va por API.rpcMos (JWT claim MOS): el servidor toma la app del claim. Solo lee; nunca lanza.
+  function _storageTeleIniciar() {
+    try {
+      if (!window.StorageTele || !S.session) return;
+      window.StorageTele.iniciar({
+        app: 'MOS',
+        version: window.__MOS_V || '',
+        deviceId: function () { try { return _getOrCreateDeviceId(); } catch (_) { return ''; } },
+        rpc: function (fn, p) { return API.rpcMos(fn, p || {}); }
+      });
+    } catch (_) {}
   }
 
   // [637] Sella en mos.dispositivos QUIÉN usa este equipo (ultima_sesion) — la misma RPC
@@ -41428,6 +41546,7 @@ const MOS = (() => {
       localStorage.setItem(k, v); return ok();
     } catch (_) {}
     _lsBannerCritico(k, true);
+    try { window.StorageTele && window.StorageTele.cuota(); } catch (_) {}   // [1066] reporte de cuota llena (tope 1/10 min)
     return false;
   }
   // [Fase 0] setItem de cachés grandes regenerables: si hay QuotaExceeded libera SOLO las vencidas propias de MOS
@@ -61665,7 +61784,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     abrirModalImpresora, guardarImpresora, eliminarImpresora, _impActualizarPreview,
     eliminarZona, _zonaActualizarPreview,
     toggleZonaActiva, toggleEstacionActiva, toggleImpresoraActiva,
-    cfgBuscar, cfgToggleSusp, _cfgDetToggle, catBuscar, catToggle,
+    cfgBuscar, cfgToggleSusp, _cfgDetToggle, stoEqRefrescar, catBuscar, catToggle,
     abrirSorpresasPanel, abrirVencimientosPanel, vencSetFiltro, vencVerProducto, vencVolver, vencHistLote,
     abrirMermasPanel, mermasSetFiltro, mermasSetAgrupar, mermasVerFoto,
     abrirModalPersonal, guardarPersonal, togglePersonalActivo, eliminarPersonal,

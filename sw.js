@@ -45,7 +45,7 @@ try {
   console.warn('[SW MOS] FCM no se pudo inicializar (push background off):', err);
 }
 
-const VERSION = '2.44.81';
+const VERSION = '2.44.82';
 const CACHE   = 'mos-v' + VERSION;
 // [egress · piloto] Cache dedicado de imágenes de Supabase Storage. Nombre ESTABLE (no cuelga de VERSION)
 //   para que las fotos sobrevivan a los updates de la app y NO se re-descarguen en cada deploy/sesión.
@@ -71,7 +71,8 @@ const ASSETS  = [
   // para forzar download nuevo. Sin esto el HTTP cache podía servir versión
   // vieja del archivo (los bumps de sw.js no invalidan recursos no-listados).
   './assets/membrete/membrete-modal.js?v=' + VERSION,
-  './assets/seguridad/seguridad-modal.js?v=' + VERSION
+  './assets/seguridad/seguridad-modal.js?v=' + VERSION,
+  './assets/storage/telemetria-storage.js?v=' + VERSION   // [1066]
 ];
 
 // ── Instalar: cachear secuencial con reporte de progreso ──
