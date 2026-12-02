@@ -180,6 +180,7 @@ function _respFallback(msg) {
 // [perf sueltos] Último recurso SIN RED: mismo path en NUESTRA caché aunque el ?v= difiera (solo se usa cuando la
 // red ya falló; con red siempre manda la URL exacta). Acotado a CACHE para no tomar entradas de otra app del origen.
 async function _matchMismoPath(req) {
+  try { if (new URL(req.url).pathname.endsWith('version.json')) return null; } catch (_) { return null; }   // version.json: nunca ignoreSearch
   try { const c = await caches.open(CACHE); return (await c.match(req, { ignoreSearch: true })) || null; } catch (_) { return null; }
 }
 
@@ -253,8 +254,8 @@ self.addEventListener('fetch', e => {
         return res;
       }
 
-      // 2) Red lenta/caída → caché (URL exacta; si no, mismo path en nuestra caché).
-      const cached = (await caches.match(e.request)) || (await _matchMismoPath(e.request));
+      // 2) Red lenta/caída → caché, SOLO URL exacta (con red lenta jamás un app.js de otra versión bajo un HTML nuevo).
+      const cached = await caches.match(e.request);
       if (cached) return cached;
 
       // 3) Sin caché → esperar a la red completa (sin timeout) por si
@@ -265,6 +266,10 @@ self.addEventListener('fetch', e => {
         _putEnCache(e.request, netFull);
         return netFull;
       }
+
+      // 3b) La red falló DE VERDAD (no solo lenta) → mismo path con otro ?v= en nuestra caché (nunca version.json).
+      const mismo = await _matchMismoPath(e.request);
+      if (mismo) return mismo;
 
       // 4) Todo falló (offline real sin caché) → Response de fallback.
       //    Garantiza que respondWith NUNCA reciba undefined ni rechazo.
