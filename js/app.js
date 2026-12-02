@@ -3037,10 +3037,12 @@ const MOS = (() => {
     // Fetch fresco (si no lo hizo el timer aún, o si se forzó)
     try {
       // [rev.687] getCategorias eliminado: S.categorias quedó sin lectores tras el 640
+      const _prodDelta = await _catIntentarDelta();   // [perf D5] delta si hay corte válido; si no, full
       const [freshProd, freshEquiv] = await Promise.all([
-        _getProductosCompartido(),
+        _prodDelta ? Promise.resolve(_prodDelta) : _getProductosCompartido(),
         API.get('getEquivalencias', { activo: '1' }).catch(() => [])
       ]);
+      if (!_prodDelta && Array.isArray(freshProd)) { try { _catDeltaSetTs(API.catalogoFullServerTs && API.catalogoFullServerTs()); } catch(_){} }
       // [FIX 500x BUG-1] freshProd null = hipo transitorio de Supabase (_conFallbackMOS ya NO cae a GAS y
       // devuelve null tras 3 reintentos). NO clobbear el catálogo con [] ni persistir cache vacío: conservar
       // lo cargado. Solo actualizar si vino un array real.
@@ -3111,37 +3113,46 @@ const MOS = (() => {
     try { localStorage.setItem(_CAT_DELTA_TS_KEY, _catDeltaTs); } catch(_){}
   }
 
+  // [perf D5] Intenta traer SOLO lo que cambió desde el baseline. Devuelve el array fusionado o null (→ el caller
+  // hace el full de siempre). Si la memoria está vacía, siembra S.productos desde el caché con corte válido
+  // (caché ≤24h con su baseline 'dts'): evita bajar productos_master_rls (~5.8 MB) en cada pestaña nueva.
+  async function _catIntentarDelta() {
+    try {
+      if (!(Array.isArray(S.productos) && S.productos.length)) {
+        const sem = _catCacheConCorte();
+        if (sem) { S.productos = sem.productos; S.equivMap = sem.equivMap || {}; _catDeltaTs = String(sem.dts); }
+      }
+      if (!(_catDeltaTs && Array.isArray(S.productos) && S.productos.length)) return null;
+      const d = await API.get('getProductosDelta', { desde: _catDeltaTs });
+      if (!(d && Array.isArray(d.productos) && d.serverTs)) return null;
+      const elimSet = new Set((d.eliminados || []).map(String));
+      const updMap  = {};
+      d.productos.forEach(pr => { if (pr && pr.idProducto != null) updMap[String(pr.idProducto)] = pr; });
+      // Merge sobre COPIA: reemplaza cambiados, quita eliminados, agrega nuevos al final.
+      // Si un id está en AMBOS (borrado y re-creado en la misma ventana), la fila fresca
+      // GANA al tombstone: updMap salió de leer la tabla actual (el producto existe HOY).
+      const usados = new Set();
+      const merged = S.productos
+        .filter(pr => { const id = String(pr.idProducto); return !elimSet.has(id) || updMap[id]; })
+        .map(pr => {
+          const id = String(pr.idProducto);
+          if (updMap[id]) { usados.add(id); return updMap[id]; }
+          return pr;
+        });
+      Object.keys(updMap).forEach(id => { if (!usados.has(id)) merged.push(updMap[id]); });
+      _catDeltaSetTs(d.serverTs);
+      return merged;
+    } catch(_) { return null; }   // cualquier error → full de siempre
+  }
+
   async function _catalogoRefreshSilencioso() {
     if (!API.isConfigured()) return;
     _refreshPNPendientes().catch(() => {});
     iconBusy('catalogo', true); // Spinner mini en el ícono del sidebar
     try {
       // ── [784] Camino DELTA: hay catálogo en memoria + baseline → pedir solo cambios (KBs vs 5.8MB).
-      let productosDelta = null;
-      if (_catDeltaTs && Array.isArray(S.productos) && S.productos.length) {
-        try {
-          const d = await API.get('getProductosDelta', { desde: _catDeltaTs });
-          if (d && Array.isArray(d.productos) && d.serverTs) {
-            const elimSet = new Set((d.eliminados || []).map(String));
-            const updMap  = {};
-            d.productos.forEach(pr => { if (pr && pr.idProducto != null) updMap[String(pr.idProducto)] = pr; });
-            // Merge sobre COPIA: reemplaza cambiados, quita eliminados, agrega nuevos al final.
-            // Si un id está en AMBOS (borrado y re-creado en la misma ventana), la fila fresca
-            // GANA al tombstone: updMap salió de leer la tabla actual (el producto existe HOY).
-            const usados = new Set();
-            const merged = S.productos
-              .filter(pr => { const id = String(pr.idProducto); return !elimSet.has(id) || updMap[id]; })
-              .map(pr => {
-                const id = String(pr.idProducto);
-                if (updMap[id]) { usados.add(id); return updMap[id]; }
-                return pr;
-              });
-            Object.keys(updMap).forEach(id => { if (!usados.has(id)) merged.push(updMap[id]); });
-            productosDelta = merged;
-            _catDeltaSetTs(d.serverTs);
-          }
-        } catch(_) { productosDelta = null; }   // cualquier error → full de siempre
-      }
+      // [perf D5] Si la memoria está vacía (pestaña nueva) y hay caché con corte válido, se siembra desde el caché.
+      const productosDelta = await _catIntentarDelta();
 
       const [freshProd, freshEquiv] = await Promise.all([
         productosDelta ? Promise.resolve(productosDelta) : _getProductosCompartido(),
@@ -3589,7 +3600,20 @@ const MOS = (() => {
     } catch { return null; }
   }
   function _catSaveCache(data) {
-    try { localStorage.setItem(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), data })); } catch {}
+    // [perf D5] 'dts' = baseline delta con el que se guardó este caché (permite arrancar caché+delta).
+    try { localStorage.setItem(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: _catDeltaTs || null, data })); } catch {}
+  }
+  // [perf D5] Caché con corte válido para delta: ≤24h y con baseline propio. (Los tombstones del server no se purgan.)
+  function _catCacheConCorte() {
+    try {
+      const raw = localStorage.getItem(CAT_CACHE_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || !obj.ts || !obj.dts || !obj.data || Date.now() - obj.ts > 24 * 3600 * 1000) return null;
+      const prods = obj.data.productos || obj.data;
+      if (!Array.isArray(prods) || !prods.length) return null;
+      return { productos: prods, equivMap: obj.data.equivMap || {}, dts: obj.dts };
+    } catch { return null; }
   }
 
   // ── Estado de filtros del catálogo ─────────────────────────
