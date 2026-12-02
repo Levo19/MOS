@@ -6,15 +6,20 @@
 //   una promesa, no se dispara otro tick hasta que termine), (c) backoff tras abort de red (api.js aborta a
 //   12 s pero la función sigue hasta ~30 s en la base: el siguiente intento espera max(2×ms, 30 s), duplica
 //   hasta 2 min) y (d) un tick de reanudación escalonado al volver a ser visible (≤2 s) si se saltó alguno.
+//   opt.ocultoMs: con la pestaña oculta sigue corriendo pero como máximo cada ocultoMs. opt.sinBackoff: sin espera extra tras abort.
 //   Devuelve el id de setInterval → se detiene con clearInterval(id) como siempre (se parchea para limpiar el registro).
 var MosVis = (function () {
   var recs = {}, aborts = 0, listo = false;
   function tick(r, force) {
-    if (document.hidden) { r.skipped = true; return; }
     var now = Date.now();
+    if (document.hidden) {
+      r.skipped = true;
+      // ocultoMs: sigue vivo con la pestaña oculta pero a ritmo lento (p. ej. heartbeat de presencia)
+      if (!r.ocultoMs || now - r.lastRun < r.ocultoMs) return;
+    }
     if (r.busy && now - r.busySince < 60000) return;   // en vuelo (tope 60 s por si la promesa nunca resuelve)
     if (!force && now < r.nextOk) return;
-    r.skipped = false; r.busy = true; r.busySince = now;
+    r.skipped = false; r.busy = true; r.busySince = now; r.lastRun = now;
     var a0 = aborts;
     var fin = function () {
       r.busy = false;
@@ -29,6 +34,9 @@ var MosVis = (function () {
     if (listo) return; listo = true;
     var ci = window.clearInterval;
     window.clearInterval = function (id) { try { delete recs[id]; } catch (_) {} return ci.apply(window, arguments); };
+    // ids de setTimeout/setInterval comparten pool en los navegadores: clearTimeout(id) también detiene el intervalo.
+    var ct = window.clearTimeout;
+    window.clearTimeout = function (id) { try { delete recs[id]; } catch (_) {} return ct.apply(window, arguments); };
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) return;
       var i = 0;
@@ -40,7 +48,7 @@ var MosVis = (function () {
   }
   function poll(fn, ms, opt) {
     iniciar();
-    var r = { fn: fn, ms: ms, busy: false, busySince: 0, skipped: false, nextOk: 0, mult: 1, sinBackoff: !!(opt && opt.sinBackoff) };
+    var r = { fn: fn, ms: ms, busy: false, busySince: 0, skipped: false, nextOk: 0, mult: 1, lastRun: 0, ocultoMs: (opt && opt.ocultoMs) || 0, sinBackoff: !!(opt && opt.sinBackoff) };
     r.id = setInterval(function () { tick(r, false); }, ms);
     recs[r.id] = r;
     return r.id;

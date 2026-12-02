@@ -380,6 +380,7 @@
   function _refrescarBadge() { if (_badgeRefreshFn) { try { _badgeRefreshFn(); } catch(_){} } }
   function arrancarBadgeAlertas() {
     if (_badgeTimer) { try { clearInterval(_badgeTimer); } catch(_){} _badgeTimer = null; }
+    _badgeRefreshFn = null; _badgeBusy = false;   // [perf QA] al detener el badge no queda un refresh colgado
     _injectCss();
     var refresh = function() {
       if (document.hidden) return;   // [perf] no consulta con la pestaña oculta

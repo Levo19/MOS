@@ -960,11 +960,12 @@ const MOS = (() => {
     // Primera llamada inmediata para que el master aparezca online al instante
     _mosHeartbeat();
     // Refrescar cada 60s mientras el panel esté abierto
-    _mosHbTimer = MosVis.poll(_mosHeartbeat, 60 * 1000);   // [perf D2] pausa con pestaña oculta (al volver: tick inmediato abajo)
+    // [perf D2 · QA] oculta: sigue latiendo pero cada 10 min (el cron de dispositivos inactivos mira ultima_conexion); al volver, tick de MosVis.
+    _mosHbTimer = MosVis.poll(_mosHeartbeat, 60 * 1000, { ocultoMs: 10 * 60 * 1000 });
     // Pausar cuando la pestaña está oculta para no spamear
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') return;
-      _mosHeartbeat();
+      // [perf QA] el latido al volver lo da MosVis (tick de reanudación); acá solo queda el self-heal del push.
       // [796 · self-heal token] Re-registrar el push token al volver al frente (throttle 5 min).
       // Sana los equipos cuyos tokens quedaron SIN device_id (pre-fix 779) o que nunca lo
       // registraron, sin que el operador tenga que re-loguearse. _pushInit(false) usa el permiso
@@ -34907,7 +34908,7 @@ const MOS = (() => {
     _cajasRefreshTimer = MosVis.poll(() => {
       if (S.view !== 'cajas' && Date.now() - _cjRefTs < 5 * 60 * 1000) return;
       return _cajasRefreshSilencioso();
-    }, 60000); // [perf] 60s (era 20s): solo respaldo; el realtime cubre lo inmediato
+    }, 60000, { sinBackoff: true }); // [perf] 60s (era 20s): solo respaldo; el realtime cubre lo inmediato
     // misma referencia de función → addEventListener no duplica aunque se llame en cada login
     document.addEventListener('visibilitychange', _cjVisHandler);
   }
@@ -41182,7 +41183,7 @@ const MOS = (() => {
         } catch(_){}
       }
       return Promise.allSettled(_pend);
-    }, 30000);
+    }, 30000, { sinBackoff: true });
   }
   function _finStopPolling() {
     if (_finPollInt) { clearInterval(_finPollInt); _finPollInt = null; }
