@@ -252,15 +252,33 @@ const MOS = (() => {
   const fmtDate  = v => v ? String(v).substring(0, 10) : '—';
   const today    = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'); };
 
-  function toast(msg, type = 'info') {
+  // [toast 2.44.85] Respeta la duración opcional (3er argumento, ms) y los tipos que de verdad se usan:
+  //   'warn'/'warning' → ámbar (antes salía gris), 'success' = 'ok', 'danger' = 'error'. Sin duración se
+  //   mantiene lo de siempre: error 10 s, info/ok 3,5 s; aviso 5 s (texto largo, antes se cortaba a 3,5 s).
+  //   Al mostrarse se re-coloca al final del <body>: su z-index es el máximo (2147483647) y, a igual z-index,
+  //   gana el último en el DOM → queda por encima de cualquier modal/overlay creado dinámicamente.
+  const TOAST_ESTILOS = {
+    error: { bg: '#450a0a', bd: '#7f1d1d', fg: '#fca5a5', ms: 10000 },
+    ok:    { bg: '#052e16', bd: '#14532d', fg: '#86efac', ms: 3500 },
+    warn:  { bg: '#451a03', bd: '#92400e', fg: '#fcd34d', ms: 5000 },
+    info:  { bg: '#1e293b', bd: '#334155', fg: '#e2e8f0', ms: 3500 },
+  };
+  const TOAST_ALIAS = { success: 'ok', warning: 'warn', danger: 'error', err: 'error' };
+  function toast(msg, type = 'info', duracion) {
     const el = $('toast');
+    if (!el) return;
+    const k = TOAST_ALIAS[type] || type;
+    const est = TOAST_ESTILOS[k] || TOAST_ESTILOS.info;
     el.textContent = msg;
-    el.style.background = type === 'error' ? '#450a0a' : type === 'ok' ? '#052e16' : '#1e293b';
-    el.style.borderColor = type === 'error' ? '#7f1d1d' : type === 'ok' ? '#14532d' : '#334155';
-    el.style.color        = type === 'error' ? '#fca5a5' : type === 'ok' ? '#86efac'  : '#e2e8f0';
+    el.style.background  = est.bg;
+    el.style.borderColor = est.bd;
+    el.style.color       = est.fg;
+    try { if (document.body && document.body.lastElementChild !== el) document.body.appendChild(el); } catch (_) {}
     el.classList.remove('hide');
     clearTimeout(el._t);
-    el._t = setTimeout(() => el.classList.add('hide'), type === 'error' ? 10000 : 3500);
+    const d = Number(duracion);
+    const ms = (Number.isFinite(d) && d > 0) ? Math.min(d, 60000) : est.ms;
+    el._t = setTimeout(() => el.classList.add('hide'), ms);
   }
 
   function setStatus(connected) {
@@ -6266,14 +6284,20 @@ const MOS = (() => {
   const _PN_MESES = ['ene','feb','mar','abr','may','jun','jul','ago','set','oct','nov','dic'];
   function _pnFechaKey(pn) {
     const raw = (pn.guia && pn.guia.fecha) || pn.fechaRegistro || pn.fechaCreacion || '';
-    const d = raw ? new Date(raw) : null;
+    // [fecha-mes 2.44.85] 'YYYY-MM-DD' (día ya en Lima) se arma como fecha LOCAL a mediodía: new Date('YYYY-MM-DD')
+    //   es medianoche UTC = 19:00 del día anterior en Perú → la etiqueta salía un día antes ("Ayer" para hoy).
+    const _ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(raw).trim());
+    const d = _ymd ? new Date(+_ymd[1], +_ymd[2] - 1, +_ymd[3], 12) : (raw ? new Date(raw) : null);
     if (!d || isNaN(d)) return { key: 'zsin', label: 'Sin fecha', ts: 0 };
     const hoy = new Date(); const ayer = new Date(Date.now() - 864e5);
     const sameDay = (a, b) => a.toDateString() === b.toDateString();
     const dd = String(d.getDate()).padStart(2, '0');
     const label = sameDay(d, hoy) ? 'Hoy' : sameDay(d, ayer) ? 'Ayer'
       : `${['dom','lun','mar','mié','jue','vie','sáb'][d.getDay()]} ${dd} ${_PN_MESES[d.getMonth()]}`;
-    return { key: d.toISOString().slice(0, 10), label, ts: d.getTime() };
+    // [fecha-mes 2.44.85] clave por día LOCAL (antes toISOString = día UTC: lo registrado después de las 19:00
+    //   caía en el grupo del día siguiente, con la misma etiqueta repetida).
+    const key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + dd;
+    return { key, label, ts: d.getTime() };
   }
   function _pnAgrupadoPorFechaHTML(lista, modo) {
     const grupos = {};
@@ -27835,13 +27859,17 @@ const MOS = (() => {
     const grupos = {};
     rows.forEach(a => {
       const f = a.fecha ? new Date(a.fecha) : null;
-      const key = f ? f.toISOString().substring(0, 10) : '—';
+      // [fecha-mes 2.44.85] agrupar por día LOCAL (antes día UTC: desde las 19:00 se iba al día siguiente) y
+      //   armar la etiqueta a mediodía local (new Date('YYYY-MM-DD') = medianoche UTC → mostraba el día anterior).
+      const key = (f && !isNaN(f.getTime()))
+        ? f.getFullYear() + '-' + String(f.getMonth() + 1).padStart(2, '0') + '-' + String(f.getDate()).padStart(2, '0')
+        : '—';
       if (!grupos[key]) grupos[key] = [];
       grupos[key].push(a);
     });
     const keys = Object.keys(grupos).sort().reverse();
     cont.innerHTML = keys.map(k => {
-      const f = new Date(k);
+      const f = new Date(k + 'T12:00:00');
       const lbl = isNaN(f.getTime()) ? k : f.toLocaleDateString('es-PE', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
       const acciones = grupos[k];
       return `<div class="card p-3" style="background:#0d1526;border:1px solid #1e293b;">
@@ -34035,14 +34063,37 @@ const MOS = (() => {
   // CONVERTIR NV → CPE (boleta/factura retroactivo)
   // ──────────────────────────────────────────────────────────
   // [985] ¿el ticket es de un mes calendario ANTERIOR? (hora Perú, UTC-5). Bloqueo proactivo; el server re-valida.
+  // [fecha-mes 2.44.85] Bug 02-dic: el ticket trae `fecha` = 'YYYY-MM-DD' (día Lima, ya convertido en el SQL);
+  //   new Date('2026-12-01') es medianoche UTC y al restar 5 h caía en 30-nov → bloqueaba TODOS los tickets del
+  //   día 1 de cada mes. Ahora: texto sin zona ('YYYY-MM-DD' o 'YYYY-MM-DD HH:MM') ya es hora Lima → año/mes se
+  //   leen del texto; con zona (Z / ±HH:MM) o epoch ms se convierte a Lima. Si no se puede determinar → null y
+  //   NO se bloquea en cliente (me.convertir_nv_cpe re-valida con America/Lima). Perú no tiene horario de verano.
+  function _ymLima(f) {
+    const LIMA_MS = 5 * 3600 * 1000;
+    const desdeMs = ms => { const l = new Date(ms - LIMA_MS); return l.getUTCFullYear() * 12 + l.getUTCMonth(); };
+    try {
+      if (f instanceof Date) return isNaN(f) ? null : desdeMs(f.getTime());
+      if (typeof f === 'number') return (Number.isFinite(f) && f > 1e11) ? desdeMs(f) : null;   // epoch ms
+      const s = String(f == null ? '' : f).trim();
+      const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i.exec(s);
+      if (!m) return null;                                   // 'HH:MM', basura, dd/mm/aaaa… → indeterminado
+      const anio = +m[1], mes = +m[2];
+      if (mes < 1 || mes > 12 || +m[3] < 1 || +m[3] > 31) return null;
+      if (!m[6]) return anio * 12 + (mes - 1);               // sin zona = hora Lima → tal cual
+      const ms = Date.parse(s.replace(' ', 'T').replace(/([+-]\d{2})(\d{2})$/, '$1:$2').replace(/([+-]\d{2})$/, '$1:00'));
+      return Number.isFinite(ms) ? desdeMs(ms) : null;
+    } catch (_) { return null; }
+  }
   function _esMesAnterior(f) {
-    try { const toYM = dt => { const l = new Date(dt.getTime() - 5 * 3600 * 1000); return l.getUTCFullYear() * 12 + l.getUTCMonth(); };
-      const d = new Date(f); if (isNaN(d)) return false; return toYM(d) < toYM(new Date()); } catch (_) { return false; }
+    const ym = _ymLima(f);
+    if (ym == null) return false;                             // indeterminado → no bloquear (el server decide)
+    return ym < _ymLima(Date.now());                          // mes actual también en Lima, sin importar la TZ del equipo
   }
   function _tkConvertirOpen(t) {
     // Candado de mes (claro + háptico): un ticket de un mes anterior NO se convierte (no metemos IGV de otro mes).
-    const _f = t.fecha || t.ts || t.fechaVenta || t.hora || t.creado;
-    if (_f && _esMesAnterior(_f)) {
+    // [fecha-mes 2.44.85] Se usa el primer campo que sea fecha reconocible; `t.hora` ('HH:MM') ya no entra.
+    const _f = [t.fecha, t.ts, t.fechaVenta, t.creado].find(v => _ymLima(v) != null);
+    if (_f != null && _esMesAnterior(_f)) {
       try { navigator.vibrate([70, 40, 70, 40, 70]); } catch (_) {}
       toast('📅 Ticket de un mes anterior — no se convierte (para no declarar IGV de otro mes). El cliente debía pedir su comprobante al pagar.', 'warn', 7000);
       return;
@@ -50986,7 +51037,8 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
       const d = new Date();
       const day = d.getDay() || 7; // domingo=7
       d.setDate(d.getDate() - day + 1);
-      inp.value = d.toISOString().substring(0, 10);
+      // [fecha-mes 2.44.85] fecha LOCAL (antes toISOString = UTC: desde las 19:00 el lunes salía como martes).
+      inp.value = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
     }
   }
 
@@ -59372,7 +59424,8 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
       const chip=$('facEstadoChip'); if(chip) chip.textContent='solo admin';
       return;
     }
-    const hoy = new Date().toISOString().slice(0,10);
+    // [fecha-mes 2.44.85] "hoy" en Lima (antes día UTC: desde las 19:00 el filtro quedaba en mañana → historial vacío).
+    const hoy = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0,10);
     const hd=$('facHistDesde'), hh=$('facHistHasta'); if(hd&&!hd.value) hd.value=hoy; if(hh&&!hh.value) hh.value=hoy;
     if (!S.fac.items.length) S.fac.items=[{desc:'',cant:1,precio:0,tig:1}];
     if (!S.fac.pendingLocalId) S.fac.pendingLocalId = _facNewLocalId();  // estable por comprobante (anti doble-emisión)
