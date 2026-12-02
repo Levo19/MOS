@@ -55,7 +55,7 @@ const MOS = (() => {
 
   function _getSession()      { try { return JSON.parse(localStorage.getItem(SESSION_KEY)); } catch { return null; } }
   function _saveSession(s)    { _lsSetCritico(SESSION_KEY, JSON.stringify(s)); }
-  function _clearSession()    { localStorage.removeItem(SESSION_KEY); }
+  function _clearSession()    { localStorage.removeItem(SESSION_KEY); try { _lsBannerCritico(SESSION_KEY, false); } catch(_) {} }   // logout pasa por acá
 
   // ── AUDIT CONTEXT — quién/cuándo/dónde para auditoría ──────────
   // [v2.43.179 BUG ROOT-CAUSE FIX] Unificar deviceId con DeviceAuth (single
@@ -12929,7 +12929,7 @@ const MOS = (() => {
     try { _lsSetCritico(key, JSON.stringify({ canon, sat, ts: Date.now() })); } catch(_){}
   }
   function _p2DraftSaveDebounced() { clearTimeout(S._p2DraftT); S._p2DraftT = setTimeout(_p2DraftSave, 350); }
-  function _p2DraftClear() { clearTimeout(S._p2DraftT); const key = S._paso2DraftKey; if (key) { try { localStorage.removeItem(key); } catch(_){} } }
+  function _p2DraftClear() { clearTimeout(S._p2DraftT); const key = S._paso2DraftKey; if (key) { try { localStorage.removeItem(key); } catch(_){} try { _lsBannerCritico(key, false); } catch(_){} } }
 
   // [H2] progreso por producto: "listo" = tiene precio > 0 y (ya tenía margen · lo tocaste · es catálogo)
   function _p2FilaMarcarListo(i) {
@@ -41277,7 +41277,8 @@ const MOS = (() => {
   // [Fase 0] Escritura de claves CRÍTICAS (MOS_SESSION, mos_prov_carritos, mos_p2_draft_*): no se pierden en silencio.
   //   1) quota → liberar cachés propias vencidas y reintentar; 2) liberar regenerables AJENOS (lista exacta, se re-descargan)
   //   y reintentar; 3) si aún falla → banner rojo persistente que no bloquea la UI y se quita solo cuando la clave se guarda.
-  const _LS_REGEN_AJENOS = ['wh_productos','wh_stock','wh_equivalencias','wh_proveedores','wh_zonas','wh_impresoras','wh_pn','wh_config','wh_ajustes','wh_auditorias_c','wh_ubicaciones','wh_guias','mosexpress_stock_zonas','mosexpress_db','mosexpress_meta_zona_cache','mosexpress_clima_v1'];
+  // wh_productos arrastra sus marcadores de delta (wh_cat_sync_ts/version, wh_master_sig): sin ellos WH no pide delta sobre catálogo vacío.
+  const _LS_REGEN_AJENOS = ['wh_cat_sync_ts','wh_cat_version','wh_master_sig','wh_productos','wh_stock','wh_equivalencias','wh_proveedores','wh_zonas','wh_impresoras','wh_pn','wh_config','wh_ajustes','wh_auditorias_c','wh_ubicaciones','wh_guias','mosexpress_stock_zonas','mosexpress_db','mosexpress_meta_zona_cache','mosexpress_clima_v1'];
   function _lsBannerCritico(k, falla) {
     try {
       const f = _lsSetCritico._f || (_lsSetCritico._f = {});
