@@ -22406,7 +22406,7 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
        MOS que no estén en la lista blanca. Lo ajeno no se toca jamás (ni aunque empiece con 'mos').
        Nota: 'mos_' exige el guion bajo, por eso 'mosexpress_*' NO calza. */
     var PROPIA_RE = /^(mos_|MOS_|rizGrp_|eda_|eda2_)/;
-    var AJENA_RE = /^(mosexpress_|me_|pending_sales$|_mos_syncing$|wh_|cam_|da_|ext_horario_hasta$|seg_)/;
+    var AJENA_RE = /^(mosexpress_|me_|pending_sales$|_mos_syncing$|wh_|cam_|da_|ext_horario_hasta$|seg_|mos_turno_token$)/;
     function propia(k) { return PROPIA_RE.test(k) && !AJENA_RE.test(k); }
     var CACHE_PROPIA_RE = /^mos-(v|img)/;   // mos-v*, mos-img-*; nunca mosexpress-*, warehouse-*, wh-img-*, da-device-cache
 
