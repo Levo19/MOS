@@ -175,20 +175,30 @@ try {
   ok(JSON.stringify(mios(r).map(y => y.id)) === JSON.stringify([Y2, Y3]), 'ok parcial: solo Y2,Y3 vuelven', mios(r).map(y => y.id));
   await q('rollback to savepoint s_fwd');
 
-  // ── 3b) re-entrega al MISMO equipo no consume el tope (QA MEDIO-2) ──
-  console.log('\n[3b] re-entrega al mismo deviceId no suma entregas');
-  await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
-  for (let k = 0; k < 4; k++) {
-    await atrasar(46);
+  // ── 3b) tope por equipo: el mismo equipo hasta 6 entregas, los demás hasta 3 (QA final) ──
+  console.log('\n[3b] tope por equipo: mismo deviceId hasta 6, otro equipo hasta 3');
+  const seq = [];
+  for (let k = 0; k < 7; k++) {
+    if (k) await atrasar(46);
     r = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
+    seq.push(mios(r).length ? mios(r)[0].entrega : 0);
   }
-  ok(mios(r).length === 3 && mios(r).every(y => y.entrega === 1), 'A recibe 5 veces seguidas: entrega sigue en 1 (no agota el tope)', mios(r).map(y => [y.id, y.entrega]));
+  ok(JSON.stringify(seq) === '[1,2,3,4,5,6,0]', 'A solo: entregas 1..6 y la 7.ª no llega (voz que falla calla a los ~4-5 min)', seq);
   await atrasar(46);
   r = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_B });
-  ok(mios(r).length === 3 && mios(r).every(y => y.entrega === 2), 'luego B: entrega=2 (equipo distinto sí suma)', mios(r).map(y => [y.id, y.entrega]));
+  ok(mios(r).length === 0, 'B tras 6 de A: nada', mios(r));
+  await q('rollback to savepoint s_fwd');
+  await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
+  await atrasar(46); await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
+  await atrasar(46); await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
+  await atrasar(46);
+  r = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_B });
+  ok(mios(r).length === 0, 'tras 3 entregas a A: B (otro equipo) ya no lo recibe', mios(r));
+  r = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true, deviceId: DEV_A });
+  ok(mios(r).length === 3 && mios(r).every(y => y.entrega === 4), 'A (mismo equipo) sí: entrega=4', mios(r).map(y => [y.id, y.entrega]));
   await atrasar(46);
   r = await llamar('me.yape_pendientes_anuncio', { zona: ZONA, ack_mode: true });
-  ok(mios(r).length === 3 && mios(r).every(y => y.entrega === 3), 'sin deviceId: siempre suma (entrega=3)', mios(r).map(y => [y.id, y.entrega]));
+  ok(mios(r).length === 0, 'sin deviceId tras 4: nada (tope general 3)', mios(r));
   await q('rollback to savepoint s_fwd');
 
   // ── 4) dos equipos ──
@@ -208,9 +218,10 @@ try {
   // Plan: la selección lleva LockRows (FOR UPDATE SKIP LOCKED) y usa el índice parcial
   const plan = (await q(`explain select y.id from mos.yapes_entrantes y
        where not y.anunciado and y.ts_notificacion > now() - interval '30 minutes'
-         and (y.entregado_ts is null or y.entregado_ts < now() - interval '45 seconds') and y.entregas < 3
+         and (y.entregado_ts is null or y.entregado_ts < now() - interval '45 seconds')
+         and (y.entregas < 3 or ($2::text is not null and y.entregado_a = $2 and y.entregas < 6))
          and ($1::text is null or coalesce(y.zona,'') = '' or upper(btrim(y.zona)) = upper($1))
-       order by y.ts_notificacion limit 20 for update skip locked`, [ZONA])).map(x => x['QUERY PLAN']).join('\n');
+       order by y.ts_notificacion limit 20 for update skip locked`, [ZONA, DEV_A])).map(x => x['QUERY PLAN']).join('\n');
   console.log(plan.split('\n').map(l => '      ' + l).join('\n'));
   ok(/LockRows/.test(plan), 'plan con LockRows (SKIP LOCKED)');
   ok(/ix_yapes_no_anunciado/.test(plan), 'usa ix_yapes_no_anunciado');

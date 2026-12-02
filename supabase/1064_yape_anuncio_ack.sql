@@ -6,9 +6,8 @@
 --
 -- Diseño (compatible con ME viejos que nunca mandan ack):
 --   * p.ack_mode = true  -> entrega los Yapes con  not anunciado AND (entregado_ts is null OR entregado_ts < now()-45 s)
---                           AND entregas < 3; marca entregado_ts = now(), entregado_a = p.deviceId, entregas + 1
---                           (NO suma si se re-entrega al MISMO deviceId: ese equipo aún lo tenía en su cola de voz
---                           o su voz falló; el tope solo cuenta equipos distintos / entregas perdidas).
+--                           AND (entregas < 3 OR (entregado_a = p.deviceId AND entregas < 6)); marca entregado_ts = now(),
+--                           entregado_a = p.deviceId, entregas + 1 (siempre).
 --                           NO marca anunciado. Responde data.ack = true (el cliente solo manda ok si lo ve).
 --                           Concurrencia: FOR UPDATE SKIP LOCKED + re-chequeo del predicado en el UPDATE (EvalPlanQual)
 --                           -> dos equipos nunca reciben el mismo Yape dentro de la ventana de 45 s.
@@ -18,8 +17,9 @@
 --                           (b) el UPDATE re-chequea not anunciado + ventana de 45 s y la respuesta sale de su RETURNING:
 --                           solo se devuelve lo que ESTA llamada marcó (cierra la carrera 2.8.360/2.8.361 y la de dos
 --                           2.8.360 simultáneos). En secuencia el retorno es idéntico al vivo.
---   * Tope de 3 entregas sin ok (1 + 2 re-entregas): si un equipo no puede hablar (voz bloqueada), el Yape no se
---     repite cada 45 s durante 30 min.
+--   * Tope de entregas sin ok: 3 en general; el MISMO equipo que lo tuvo último puede seguir hasta 6 (su cola de voz o
+--     un ok perdido no le quitan el Yape a la caja que lo está cantando). Con 6 entregas cada >= 45 s, una voz que
+--     falla siempre deja de repetirse a los ~4-5 min en vez de durante toda la ventana de 30 min.
 --   * Ventana de 30 min: se mide desde ts_notificacion y NO se extiende con las re-entregas (decisión QA BAJO-5): un
 --     Yape que sigue sin ok a los 30 min de llegado deja de entregarse aunque le queden entregas.
 --
@@ -64,7 +64,7 @@ begin
        where not y.anunciado
          and y.ts_notificacion > now() - interval '30 minutes'
          and (y.entregado_ts is null or y.entregado_ts < now() - interval '45 seconds')
-         and y.entregas < 3
+         and (y.entregas < 3 or (v_dev is not null and y.entregado_a = v_dev and y.entregas < 6))
          and (v_zona is null or coalesce(y.zona,'') = '' or upper(btrim(y.zona)) = upper(v_zona))
        order by y.ts_notificacion
        limit 20
@@ -72,11 +72,11 @@ begin
     ), ent as (
       update mos.yapes_entrantes u
          set entregado_ts = now(), entregado_a = v_dev,
-             entregas = u.entregas + case when v_dev is not null and u.entregado_a = v_dev then 0 else 1 end
+             entregas = u.entregas + 1
        where u.id in (select id from cand)
          and not u.anunciado
          and (u.entregado_ts is null or u.entregado_ts < now() - interval '45 seconds')
-         and u.entregas < 3
+         and (u.entregas < 3 or (v_dev is not null and u.entregado_a = v_dev and u.entregas < 6))
       returning u.id, u.monto, u.pagador, u.estado, u.id_venta, u.entregas,
                 to_char(u.ts_notificacion at time zone 'America/Lima','HH24:MI') hora
     )
