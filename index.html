@@ -22397,7 +22397,8 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
     var BLANCA_PFX = ['mos_p2_draft_', 'mos_membrete_cola_', 'mos_jefa_aplicada_', 'mos_costos_aplicada_'];
     // 3ª réplica del deviceId (device-auth.js). Si se borra, la identidad queda sin red de seguridad.
     var CACHES_VIVOS = ['da-device-cache'];
-    // MOS no tiene IDB re-descargable: la única base es 'da_device' (identidad) → no se toca ninguna.
+    // [Fase 1] MOS guarda cachés regenerables en IndexedDB 'mos_idb' (store 'kv'): se VACÍA (no se borra la base).
+    // Nunca otras bases: mosexpress_idb (ME), wh_idb (WH) y da_device (identidad) no son de MOS.
     var IDB_BORRAR = [];
 
     /* [FASE 0 storage] MOS comparte origen (levo19.github.io) y los ~5 MB de localStorage con ME
@@ -22503,7 +22504,21 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
           }).catch(function () {}));
         }
       } catch (_) {}
-      // (iv) IndexedDB re-descargable (en MOS: ninguna — 'da_device' es identidad)
+      // (iv) IndexedDB re-descargable de MOS: vaciar mos_idb/kv (cachés regenerables). Solo esa base.
+      try {
+        if (window.indexedDB) tareas.push(new Promise(function (res) {
+          try {
+            var q = indexedDB.open('mos_idb', 1);
+            q.onupgradeneeded = function () { try { if (!q.result.objectStoreNames.contains('kv')) q.result.createObjectStore('kv'); } catch (_) {} };
+            q.onerror = q.onblocked = function () { res(); };
+            q.onsuccess = function () {
+              var d = q.result;
+              try { var t = d.transaction('kv', 'readwrite'); t.objectStore('kv').clear(); t.oncomplete = t.onerror = t.onabort = function () { try { d.close(); } catch (_) {} res(); }; }
+              catch (_) { try { d.close(); } catch (__) {} res(); }
+            };
+          } catch (_) { res(); }
+        }));
+      } catch (_) {}
       if (IDB_BORRAR.length) {
         try {
           tareas.push(Promise.resolve(
