@@ -45,7 +45,7 @@ try {
   console.warn('[SW MOS] FCM no se pudo inicializar (push background off):', err);
 }
 
-const VERSION = '2.44.79';
+const VERSION = '2.44.80';
 const CACHE   = 'mos-v' + VERSION;
 // [egress · piloto] Cache dedicado de imágenes de Supabase Storage. Nombre ESTABLE (no cuelga de VERSION)
 //   para que las fotos sobrevivan a los updates de la app y NO se re-descarguen en cada deploy/sesión.
@@ -108,12 +108,14 @@ self.addEventListener('install', e => {
 //   mos_device_id que device-auth.js guarda (localStorage → IndexedDB → Cache) para
 //   sobrevivir a un "borrar datos del sitio". Este activate la venía borrando en CADA
 //   bump de versión, dejando la identidad del equipo colgando de dos patas.
+// [FASE 0 storage] MOS comparte origen con ME (mosexpress-*) y WH (warehouse-*, wh-img-*): SOLO se borran
+//   las cachés propias (mos-v*, mos-img-*). La regex es estricta: 'mos-' es prefijo de 'mosexpress-'.
 const CACHES_INTOCABLES = ['da-device-cache', IMG_CACHE];
 self.addEventListener('activate', e => {
   e.waitUntil(
     caches.keys()
       .then(keys => Promise.all(
-        keys.filter(k => k !== CACHE && CACHES_INTOCABLES.indexOf(k) === -1).map(k => caches.delete(k))
+        keys.filter(k => /^mos-(v|img)/.test(k) && k !== CACHE && CACHES_INTOCABLES.indexOf(k) === -1).map(k => caches.delete(k))
       ))
       .then(() => self.clients.claim())
   );

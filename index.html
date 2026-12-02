@@ -22272,7 +22272,7 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
   // Imprime la versión cargada (la de ESTE index.html) y la compara con el server
   // (version.json, sin caché). Si hay una más nueva → avisa GRANDE para refrescar.
   (function () {
-    var V = '2.44.79';   // ⚠ bumpear junto con sw.js + version.json + ?v= de app.js/api.js
+    var V = '2.44.80';   // ⚠ bumpear junto con sw.js + version.json + ?v= de app.js/api.js
     try { window.__MOS_V = V; } catch (_) {}   // [658 · PURGANTE] versión ANTES de purgar (telemetría). NO es un bump extra.
     var s = 'font-size:14px;font-weight:900;padding:3px 10px;border-radius:6px;';
     console.log('%c MOS cargado · v' + V + ' ', 'background:#6366f1;color:#fff;' + s);
@@ -22315,8 +22315,9 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
               //   Borrarla acá dejaba la identidad colgando de solo dos patas; si el usuario además
               //   había hecho "borrar datos del sitio", el equipo renacía como dispositivo NUEVO y
               //   quedaba en "esperando aprobación". Se excluye siempre.
-              try { if (window.caches && caches.keys) tasks.push(caches.keys().then(function (ks) { return Promise.all(ks.filter(function (x) { return x !== 'da-device-cache'; }).map(function (x) { return caches.delete(x); })); })); } catch (_) {}
-              try { if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) tasks.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); })); } catch (_) {}
+              // [FASE 0 storage] Solo cachés propias (mos-v*, mos-img-*) y SOLO el SW con scope /MOS/: ME y WH comparten origen.
+              try { if (window.caches && caches.keys) tasks.push(caches.keys().then(function (ks) { return Promise.all(ks.filter(function (x) { return /^mos-(v|img)/.test(x); }).map(function (x) { return caches.delete(x); })); })); } catch (_) {}
+              try { if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) tasks.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.filter(function (r) { return String((r && r.scope) || '').indexOf('/MOS/') > -1; }).map(function (r) { return r.unregister(); })); })); } catch (_) {}
               Promise.all(tasks).then(_recargar, _recargar);
             };
             _limpiar();
@@ -22399,6 +22400,16 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
     // MOS no tiene IDB re-descargable: la única base es 'da_device' (identidad) → no se toca ninguna.
     var IDB_BORRAR = [];
 
+    /* [FASE 0 storage] MOS comparte origen (levo19.github.io) y los ~5 MB de localStorage con ME
+       (mosexpress_*, me_*, pending_sales, _mos_syncing) y WH (wh_*, cam_*), y con claves comunes
+       (da_*, ext_horario_hasta, seg_*). La purga ya NO hace clear(): solo borra claves PROPIAS de
+       MOS que no estén en la lista blanca. Lo ajeno no se toca jamás (ni aunque empiece con 'mos').
+       Nota: 'mos_' exige el guion bajo, por eso 'mosexpress_*' NO calza. */
+    var PROPIA_RE = /^(mos_|MOS_|rizGrp_|eda_|eda2_)/;
+    var AJENA_RE = /^(mosexpress_|me_|pending_sales$|_mos_syncing$|wh_|cam_|da_|ext_horario_hasta$|seg_)/;
+    function propia(k) { return PROPIA_RE.test(k) && !AJENA_RE.test(k); }
+    var CACHE_PROPIA_RE = /^mos-(v|img)/;   // mos-v*, mos-img-*; nunca mosexpress-*, warehouse-*, wh-img-*, da-device-cache
+
     function g(k) { try { return localStorage.getItem(k); } catch (_) { return null; } }
     function s(k, v) { try { localStorage.setItem(k, v); } catch (_) {} }
     function protegida(k) {
@@ -22474,19 +22485,20 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
       try { sessionStorage.setItem(K_BAK, JSON.stringify(snap)); } catch (_) {}
 
       var tareas = [];
-      // (ii) matar TODOS los service workers
+      // (ii) matar SOLO el service worker de MOS (scope /MOS/); ME y WH viven en el mismo origen
       try {
         if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
           tareas.push(navigator.serviceWorker.getRegistrations().then(function (rs) {
-            return Promise.all(rs.map(function (r) { return r.unregister().catch(function () {}); }));
+            return Promise.all(rs.filter(function (r) { return String((r && r.scope) || '').indexOf('/MOS/') > -1; })
+              .map(function (r) { return r.unregister().catch(function () {}); }));
           }).catch(function () {}));
         }
       } catch (_) {}
-      // (ii-b) borrar TODAS las cachés menos la réplica del deviceId
+      // (ii-b) borrar SOLO las cachés propias de MOS (la réplica del deviceId 'da-device-cache' no calza)
       try {
         if (window.caches && caches.keys) {
           tareas.push(caches.keys().then(function (ks) {
-            return Promise.all(ks.filter(function (x) { return CACHES_VIVOS.indexOf(x) === -1; })
+            return Promise.all(ks.filter(function (x) { return CACHE_PROPIA_RE.test(x) && CACHES_VIVOS.indexOf(x) === -1; })
               .map(function (x) { return caches.delete(x).catch(function () {}); }));
           }).catch(function () {}));
         }
@@ -22511,8 +22523,15 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
       var yaFue = false;
       var fin = function () {
         if (yaFue) return; yaFue = true;
-        // (iii) clear + RE-SEMBRAR la lista blanca
-        try { localStorage.clear(); } catch (_) {}
+        // (iii) borrar SOLO claves propias de MOS fuera de la lista blanca (jamás clear()) + re-sembrar por si acaso
+        try {
+          var dead = [];
+          for (var j = 0; j < localStorage.length; j++) {
+            var lk = localStorage.key(j);
+            if (lk && propia(lk) && !protegida(lk)) dead.push(lk);
+          }
+          for (var d = 0; d < dead.length; d++) { try { localStorage.removeItem(dead[d]); } catch (_) {} }
+        } catch (_) {}
         var kk;
         for (kk in snap) if (Object.prototype.hasOwnProperty.call(snap, kk)) s(kk, snap[kk]);
         var ok = 0; for (kk in snap) if (g(kk) === snap[kk]) ok++;
@@ -22551,14 +22570,14 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
     }
   })();
 </script>
-<script src="js/api.js?v=2.44.79"></script>
+<script src="js/api.js?v=2.44.80"></script>
 <!-- [v2.43.149] Sistema centralizado — con cache-buster agresivo para forzar
      reload del navegador cuando bumpamos el módulo. SIN ESTO el navegador
      puede usar la versión cacheada de HTTP indefinidamente, ignorando los
      bumps de sw.js. Bug reportado: usuario seguía viendo error "Lote en curso"
      de v2.43.146 después de v2.43.148. -->
-<script src="./assets/membrete/membrete-modal.js?v=2.44.79"></script>
-<script src="./assets/seguridad/seguridad-modal.js?v=2.44.79"></script>
+<script src="./assets/membrete/membrete-modal.js?v=2.44.80"></script>
+<script src="./assets/seguridad/seguridad-modal.js?v=2.44.80"></script>
 <!-- [v2.43.187] AdhesivoPreview — render visual del adhesivo unificado con WH.
      Mismo módulo en /assets/adhesivo/preview.js — backend Envasados.gs pixel-perfect. -->
 <script src="./assets/adhesivo/preview.js?v=1.4.0"></script>
@@ -22567,8 +22586,8 @@ html.da-pre-block #da-fatal-fallback { visibility: visible !important; }
 <script src="js/qrcode-generator.js?v=2.43.648"></script>
 <script src="./assets/editor-adhesivos/converter.js?v=1.0.5"></script>
 <script src="./assets/editor-adhesivos/editor.js?v=2.3.0"></script>
-<script src="js/app.js?v=2.44.79"></script>
-<script src="js/buzon.js?v=2.44.79"></script>
+<script src="js/app.js?v=2.44.80"></script>
+<script src="js/buzon.js?v=2.44.80"></script>
 <!-- [v2.43.196 FIX] Bootstrap del Editor de Avisos
      BUG ANTERIOR: usabamos `if (!window.MOS) return;` pero app.js declara
      `const MOS = (() => {...})()` que es global script-level pero NO se
