@@ -92,7 +92,14 @@
     pushT = setInterval(pushIce, 800);
   }
 
+  var _syncBusy = false, _syncBusyTs = 0;   // [perf D7] guarda en vuelo: sin esto, si la red tarda >700 ms se apilan espia_sync
   async function sync() {
+    if (cerrado || !pc) return;
+    if (_syncBusy && Date.now() - _syncBusyTs < 15000) return;
+    _syncBusy = true; _syncBusyTs = Date.now();
+    try { await _syncImpl(); } finally { _syncBusy = false; }
+  }
+  async function _syncImpl() {
     if (cerrado || !pc) return;
     var r = await rpc('espia_sync', { sesionId: SESION, lado: 'device', iceDesde: iceDesde, necesito: { sdpOferta: !ofertaAplicada, ice: true } });
     if (!r || !r.ok || !r.data) return;

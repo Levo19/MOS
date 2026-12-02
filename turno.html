@@ -368,11 +368,25 @@ function startCountdown() {
   clearInterval(timer);
   countdown = REFRESH;
   timer = setInterval(() => {
+    if (document.hidden) { _tvPausado = true; return; }   // [perf D8] pestaña oculta: sin consultas (mint-mos + datos_turno)
     countdown--;
     const el = $('countdown');
     if (el) el.textContent = '0:' + String(countdown).padStart(2,'0');
-    if (countdown <= 0) { loadData(); countdown = REFRESH; }
+    if (countdown <= 0) { countdown = REFRESH; _tvCargar(); }
   }, 1000);
+  if (!_tvVisOn) {
+    _tvVisOn = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && _tvPausado) { _tvPausado = false; countdown = REFRESH; _tvCargar(); }   // al volver: refresco inmediato
+    });
+  }
+}
+// [perf D8] guarda en vuelo: no encimar un refresco mientras el anterior sigue (mint-mos + datos_turno)
+let _tvPausado = false, _tvVisOn = false, _tvBusy = false, _tvBusyTs = 0;
+function _tvCargar() {
+  if (_tvBusy && Date.now() - _tvBusyTs < 60000) return;
+  _tvBusy = true; _tvBusyTs = Date.now();
+  Promise.resolve(loadData()).catch(() => {}).then(() => { _tvBusy = false; });
 }
 
 function whatsappShare(data) {
