@@ -279,6 +279,12 @@ const MOS = (() => {
     const d = Number(duracion);
     const ms = (Number.isFinite(d) && d > 0) ? Math.min(d, 60000) : est.ms;
     el._t = setTimeout(() => el.classList.add('hide'), ms);
+    // [QA 2.44.85] Encima de todo puede tapar la X de un modal (esquina sup. der.): tocarlo lo cierra ya.
+    if (!el._tapCierra) {
+      el._tapCierra = true;
+      el.style.cursor = 'pointer';
+      el.addEventListener('click', () => { clearTimeout(el._t); el.classList.add('hide'); });
+    }
   }
 
   function setStatus(connected) {
