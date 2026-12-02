@@ -24422,8 +24422,8 @@ const MOS = (() => {
       }
     });
     // [1066] Equipos y almacenamiento: al abrir (si el dato tiene > 1 min) y cada 5 min solo con Infra visible.
-    if (Date.now() - _stoEq.ts > 60000) _stoEqCargar();
-    if (!_intervalStoEq) _intervalStoEq = MosVis.poll(() => {
+    if (!_stoEq.vetado && Date.now() - _stoEq.ts > 60000) _stoEqCargar();
+    if (!_stoEq.vetado && !_intervalStoEq) _intervalStoEq = MosVis.poll(() => {
       if (S.view !== 'config' || S.cfgTab !== 'infra' || document.hidden) return;
       return _stoEqCargar();
     }, 5 * 60 * 1000);
@@ -25495,16 +25495,21 @@ const MOS = (() => {
   // calcula mos.storage_equipos: rojo = localStorage > 4 MB, cuota llena en 24 h o cola con > 2 h; amarillo =
   // localStorage > 3 MB o cola pendiente. Se consulta al abrir Infra y cada 5 min SOLO con la vista abierta
   // (MosVis: pausa con la pestaña oculta). renderInfra repinta desde este caché, sin pedir nada a la base.
-  const _stoEq = { data: null, ts: 0, cargando: false, error: '' };
+  const _stoEq = { data: null, ts: 0, cargando: false, error: '', vetado: false };
   let _intervalStoEq = null;
   async function _stoEqCargar() {
-    if (_stoEq.cargando) return;
+    if (_stoEq.cargando || _stoEq.vetado) return;
     _stoEq.cargando = true;
     try {
       const usuario = (S.session && (S.session.nombre || S.session.idPersonal)) || '';
       const j = await API.rpcMos('storage_equipos', { usuario });
       if (j && j.ok === true && Array.isArray(j.data)) { _stoEq.data = j.data; _stoEq.error = ''; }
       else _stoEq.error = (j && j.error) || 'SIN_RESPUESTA';
+      // [1066 QA] sin permiso (no es MASTER/ADMIN o token sin claim MOS): no se insiste en esta sesión.
+      if (_stoEq.error === 'ROL_NO_AUTORIZADO' || _stoEq.error === 'NO_AUTORIZADO') {
+        _stoEq.vetado = true;
+        if (_intervalStoEq) { clearInterval(_intervalStoEq); _intervalStoEq = null; }
+      }
     } catch (_) { _stoEq.error = 'SIN_CONEXION'; }
     finally { _stoEq.cargando = false; _stoEq.ts = Date.now(); }
     if (S.view === 'config' && S.cfgTab === 'infra') { try { renderInfra(); } catch (_) {} }
@@ -25558,7 +25563,7 @@ const MOS = (() => {
           <td style="${td};white-space:nowrap">${_stoHace(r.ts)}${r.ultimoCuotaTs ? `<div style="font-size:11px;color:#f87171">cuota ${_stoHace(r.ultimoCuotaTs)}</div>` : ''}</td>
         </tr>`;
       }).join('');
-      cuerpo = `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:10px">
+      cuerpo = `<div data-sto-scroll style="overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:10px">
         <table style="width:100%;min-width:640px;border-collapse:collapse">
           <thead><tr><th style="${th}"></th><th style="${th}">Equipo</th><th style="${th}">localStorage</th><th style="${th}">Claves más pesadas</th><th style="${th}">Colas</th><th style="${th}">Último reporte</th></tr></thead>
           <tbody>${rows}</tbody></table></div>`;
@@ -25684,6 +25689,9 @@ const MOS = (() => {
     const zonasHTML = zonas.length
       ? _cfgEyebrow('B', 'Zonas · estaciones · impresoras · equipos') + zonas.map(z => _cfgZona(z, estaciones, impresoras)).join('')
       : '';
+    // [1066 QA] el repintado de 10 s reemplaza la tabla de almacenamiento: conservar su scroll horizontal (celular).
+    let _stoScroll = 0;
+    try { const _sc = cont.querySelector('[data-sto-scroll]'); if (_sc) _stoScroll = _sc.scrollLeft; } catch (_) {}
     cont.innerHTML =
       _cfgCmdBar() +
       _cfgVoz() +
@@ -25697,6 +25705,7 @@ const MOS = (() => {
       _cfgLife() +
       _cfgStorage() +   // [1066] equipos y almacenamiento
       _cfgArch();
+    if (_stoScroll) { try { const _sc = cont.querySelector('[data-sto-scroll]'); if (_sc) _sc.scrollLeft = _stoScroll; } catch (_) {} }
     _dispActualizarMapa();
     // [636 · háptico] tap en cards de dispositivo / botoneras / toggles → vibración suave
     // (Android; iOS la ignora sin romper). Un solo listener delegado, pasivo.
