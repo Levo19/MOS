@@ -222,7 +222,11 @@ const MOS = (() => {
     // [RIZ CARRITO] el FAB flotante solo vive en la vista 'zona' (oculto en cualquier otra vista).
     if (viewName !== 'zona') { try { const _f = $('zonaCartFab'); if (_f) _f.classList.add('hidden'); } catch (_) {} }
     if (viewName === 'config') _cfgIniciarAutoRefresh();
-    else _cfgDetenerAutoRefresh();
+    else {
+      _cfgDetenerAutoRefresh();
+      // [perf D1] Config ya no consulta la base al salir: Infra (15s/25s) y Personal (30s) paran con la vista.
+      try { _detenerRefreshInfra(); _detenerRefreshPersonal(); } catch (_) {}
+    }
     // [v2.41.58] Polling 30s Personal del Día: solo en finanzas
     if (viewName !== 'finanzas' && typeof _finStopPolling === 'function') {
       try { _finStopPolling(); } catch(_){}
@@ -284,6 +288,14 @@ const MOS = (() => {
     // módulo se oculta — el pedido ya está en pantalla; al salir reaparece con pop).
     _provFabRender();
     if (!S.loaded[viewName]) loadView(viewName);
+    else {
+      // [perf D2] los pollers de Proveedores y Eco ya no corren en otras vistas: al volver, refrescar si quedó viejo.
+      try {
+        if (viewName === 'proveedores' && Date.now() - (S._provTs || 0) > 120000) loadProveedores().catch(() => {});
+        if (viewName === 'cajas' && Date.now() - _cjRefTs > 60000 && typeof _cajasRefreshSilencioso === 'function') _cajasRefreshSilencioso();
+        if (viewName === 'dashboard' && Date.now() - (S._ecoTs || 0) > 60000) _refreshEcoStatus();
+      } catch (_) {}
+    }
   }
 
   function fabAction() {
@@ -948,7 +960,7 @@ const MOS = (() => {
     // Primera llamada inmediata para que el master aparezca online al instante
     _mosHeartbeat();
     // Refrescar cada 60s mientras el panel esté abierto
-    _mosHbTimer = setInterval(_mosHeartbeat, 60 * 1000);
+    _mosHbTimer = MosVis.poll(_mosHeartbeat, 60 * 1000);   // [perf D2] pausa con pestaña oculta (al volver: tick inmediato abajo)
     // Pausar cuando la pestaña está oculta para no spamear
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') return;
@@ -1163,6 +1175,7 @@ const MOS = (() => {
   }
 
   async function _refreshEcoStatus() {
+    S._ecoTs = Date.now();
     try {
       const eco = await API.get('getEcoStatus', {});
       S._ecoData = eco || null;
@@ -1178,7 +1191,8 @@ const MOS = (() => {
 
   function _startEcoAutoRefresh() {
     if (_ecoRefreshTimer) clearInterval(_ecoRefreshTimer);
-    _ecoRefreshTimer = setInterval(_refreshEcoStatus, 60000); // cada 60s
+    // [perf D2] eco_status solo lo pintan los chips del Dashboard: no consultar en otras vistas ni con pestaña oculta.
+    _ecoRefreshTimer = MosVis.poll(() => { if (S.view !== 'dashboard') return; return _refreshEcoStatus(); }, 60000); // cada 60s
   }
 
   // ── DASHBOARD · CABINA SEMANAL [948] ─────────────────────────
@@ -1620,7 +1634,7 @@ const MOS = (() => {
   // ── tiempo real: la semana en curso sigue vendiendo → refresca y acumula la barra con efecto "+" ──
   function _cabLiveStart() {
     if (_cabLiveTimer) { clearInterval(_cabLiveTimer); _cabLiveTimer = null; }
-    _cabLiveTimer = setInterval(_cabLiveTick, 30000);
+    _cabLiveTimer = MosVis.poll(_cabLiveTick, 30000);   // [perf D2] guarda en vuelo + backoff
   }
   async function _cabLiveTick() {
     try {
@@ -3413,7 +3427,7 @@ const MOS = (() => {
   function _startCatVerPoll() {
     if (_catVerBaseline == null) _catVerBaseline = _catVerLoadBaseline();
     if (_catVerTimer) clearInterval(_catVerTimer);
-    _catVerTimer = setInterval(_catVerPoll, CAT_VER_POLL_MS);
+    _catVerTimer = MosVis.poll(_catVerPoll, CAT_VER_POLL_MS);   // [perf D2/D6] backoff tras abort
     if (!_catVerHandlersOn) {
       _catVerHandlersOn = true;
       // Al volver el foco / hacerse visible: chequeo inmediato (el admin que vuelve a la pestaña
@@ -3562,7 +3576,7 @@ const MOS = (() => {
     // realtime de mos.catalogo_meta + el chequeo al recuperar foco ya re-pullan dirigido
     // a cambios reales. Este timer solo cubre el caso extremo "el poller de versión
     // también falló"; a 10min sigue cubriéndolo y quita el 90% del tráfico.
-    _catRefreshTimer = setInterval(_catalogoRefreshSilencioso, 10 * 60 * 1000);
+    _catRefreshTimer = MosVis.poll(_catalogoRefreshSilencioso, 10 * 60 * 1000);   // [perf D2] pausa oculta (delta, no full)
     _startCatVerPoll();           // poller por-versión (re-pull dirigido a cambios reales)
     // [Realtime catálogo] PUSH ~0s: el evento UPDATE de mos.catalogo_meta despierta el MISMO
     // poller money-safe (_catVerPoll: lee versión, compara baseline, difiere si hay edición
@@ -9262,9 +9276,9 @@ const MOS = (() => {
   function _envPollingControl(activar) {
     if (activar) {
       if (S._envPollTimer) return;
-      S._envPollTimer = setInterval(async () => {
+      S._envPollTimer = MosVis.poll(async () => {   // [perf D2] pausa oculta + guarda en vuelo
         try {
-          if (S.almTab !== 'env') return;
+          if (S.view !== 'almacen' || S.almTab !== 'env') return;
           const r = await API.get('getEnvasadosWarehouse', { limit: '500' });
           const e = r || [];
           if (JSON.stringify(e) !== JSON.stringify(S.envasados)) {
@@ -18234,6 +18248,7 @@ const MOS = (() => {
       const lista = Array.isArray(fresh) ? fresh : (fresh && fresh.data) || [];
       const changed = JSON.stringify(lista) !== JSON.stringify(S.proveedores);
       S.proveedores = lista;
+      S._provTs = Date.now();
       _provSaveCache(lista);
       if (changed || !cached) renderProveedores();
       // Pre-fetch de productos en background (silencioso, no bloquea UI)
@@ -18264,8 +18279,10 @@ const MOS = (() => {
   let _provRefreshTimer = null;
   function _startProvRefresh() {
     if (_provRefreshTimer) clearInterval(_provRefreshTimer);
-    _provRefreshTimer = setInterval(() => {
-      loadProveedores().catch(() => {});
+    // [perf D2] solo en la vista Proveedores (al entrar se refresca si pasó >2 min, ver nav); pausa oculta.
+    _provRefreshTimer = MosVis.poll(() => {
+      if (S.view !== 'proveedores') return;
+      return loadProveedores().catch(() => {});
     }, 120000); // cada 2 minutos
   }
 
@@ -23507,10 +23524,10 @@ const MOS = (() => {
   let _cfgAutoTimer = null;
   function _cfgIniciarAutoRefresh() {
     if (_cfgAutoTimer) clearInterval(_cfgAutoTimer);
-    _cfgAutoTimer = setInterval(() => {
+    _cfgAutoTimer = MosVis.poll(() => {
       if (!S.session || S.view !== 'config') return;
       if (document.visibilityState !== 'visible') return;
-      _cfgRefreshSilencioso();
+      return _cfgRefreshSilencioso();
     }, 60 * 1000);
   }
   function _cfgDetenerAutoRefresh() {
@@ -24224,8 +24241,8 @@ const MOS = (() => {
       }
     });
     if (_intervalInfra) return;
-    _intervalInfra = setInterval(async () => {
-      if (S.cfgTab !== 'infra' || document.hidden) return;
+    _intervalInfra = MosVis.poll(async () => {   // [perf D1] pausa oculta + guarda en vuelo + backoff
+      if (S.view !== 'config' || S.cfgTab !== 'infra' || document.hidden) return;
       try {
         const data = await API.get('getDispositivos', {});
         if (Array.isArray(data)) {
@@ -24244,13 +24261,13 @@ const MOS = (() => {
     }, 15 * 1000); // cada 15s para sentir tiempo real
     // [FIX 500x OPT-1] capturar los 2 timers (antes anónimos → fugados en cada entrar/salir de Infra).
     // Estado de impresoras PrintNode cada 25s mientras Infra esté abierto
-    _intervalInfraPrinters = setInterval(() => {
-      if (S.cfgTab !== 'infra' || document.hidden) return;
-      _refrescarEstadoImpresoras(true);
+    _intervalInfraPrinters = MosVis.poll(() => {
+      if (S.view !== 'config' || S.cfgTab !== 'infra' || document.hidden) return;
+      return _refrescarEstadoImpresoras(true);
     }, 25 * 1000);
     // Re-render local cada 10s para que los "hace Xs" se actualicen sin esperar fetch
     _intervalInfraRender = setInterval(() => {
-      if (S.cfgTab !== 'infra' || document.hidden) return;
+      if (S.view !== 'config' || S.cfgTab !== 'infra' || document.hidden) return;
       try { renderInfra(); } catch(_) {}
     }, 10 * 1000);
   }
@@ -24265,8 +24282,8 @@ const MOS = (() => {
   let _intervalPersonal = null;
   function _arrancarRefreshPersonal() {
     if (_intervalPersonal) return;
-    _intervalPersonal = setInterval(async () => {
-      if (S.cfgTab !== 'personal' || document.hidden) return;
+    _intervalPersonal = MosVis.poll(async () => {   // [perf D1] pausa oculta + guarda en vuelo + backoff
+      if (S.view !== 'config' || S.cfgTab !== 'personal' || document.hidden) return;
       try {
         const [personRes, mosRes, dispRes] = await Promise.allSettled([
           API.get('getPersonalMaster', { appOrigen: 'warehouseMos' }),
@@ -26364,11 +26381,9 @@ const MOS = (() => {
   // El refresh real ocurre cuando se guarda (via onGuardar callback) y al
   // navegar a la pestaña. Polling 60s es solo red de seguridad para que
   // otro admin que cambió el horario se vea reflejado eventualmente.
-  setInterval(() => {
-    if (S.cfgTab !== 'personal') return;
-    ['mosExpress', 'warehouseMos', 'MOS'].forEach(app => {
-      if ($(`horAppTtl_${app}`)) _refrescarHorarioCard(app);
-    });
+  MosVis.poll(() => {   // [perf D1] solo en Config>Personal visible; pausa con pestaña oculta
+    if (S.view !== 'config' || S.cfgTab !== 'personal') return;
+    return Promise.all(['mosExpress', 'warehouseMos', 'MOS'].map(app => $(`horAppTtl_${app}`) ? _refrescarHorarioCard(app) : null));
   }, 60000);
 
   // Render del CHIP de horario custom dentro de la card del operador
@@ -34842,7 +34857,11 @@ const MOS = (() => {
   function _startCajasRefresh() {
     _stopCajasRefresh();
     _cajasRefreshSilencioso(); // fetch inmediato
-    _cajasRefreshTimer = setInterval(() => _cajasRefreshSilencioso(), 60000); // [perf] 60s (era 20s): solo respaldo; el realtime cubre lo inmediato
+    // [perf D3] 60s solo con la vista Cajas abierta; en otras vistas cada 5 min (nadie mira ese dato). Pausa oculta + guarda + backoff.
+    _cajasRefreshTimer = MosVis.poll(() => {
+      if (S.view !== 'cajas' && Date.now() - _cjRefTs < 5 * 60 * 1000) return;
+      return _cajasRefreshSilencioso();
+    }, 60000); // [perf] 60s (era 20s): solo respaldo; el realtime cubre lo inmediato
     // misma referencia de función → addEventListener no duplica aunque se llame en cada login
     document.addEventListener('visibilitychange', _cjVisHandler);
   }
@@ -35699,7 +35718,7 @@ const MOS = (() => {
     await audioRefrescarEstado();
     audioListarSesiones();
     if (_audioPollTimer) clearInterval(_audioPollTimer);
-    _audioPollTimer = setInterval(audioRefrescarEstado, 10 * 1000);
+    _audioPollTimer = MosVis.poll(audioRefrescarEstado, 10 * 1000);   // [perf D2] pausa oculta + guarda en vuelo
   }
 
   // Cerrar modal cancela el poll
@@ -41093,28 +41112,30 @@ const MOS = (() => {
   function _finStartPolling() {
     _finStopPolling();
     _finPollTickCount = 0;
-    _finPollInt = setInterval(() => {
+    _finPollInt = MosVis.poll(() => {   // [perf D2] pausa oculta + guarda en vuelo + backoff (solo control del polling; la lógica de Finanzas no cambia)
       if (S.view !== 'finanzas') { _finStopPolling(); return; }
       _finPollTickCount++;
+      const _pend = [];
       // Refresh silencioso del día visible — sin animación. finCargar usa
       // hash rápido para detectar cambios y _finRenderPersonal usa diff
       // minimal → no parpadea si nada cambió.
-      try { finCargar({ animate: false, _silent: true }); } catch(_){}
+      try { _pend.push(finCargar({ animate: false, _silent: true })); } catch(_){}
       // Cada 2 ticks (60s) refresca también liquidaciones pendientes —
       // antes esto lo hacía _finanzasRefreshSilencioso a 60s, ahora se
       // hace en el mismo tren del polling 30s. Evita duplicar intervals.
       if (_finPollTickCount % 2 === 0) {
         try {
-          API.get('getLiquidacionesPendientesSemana', {}).then(r => {
+          _pend.push(API.get('getLiquidacionesPendientesSemana', {}).then(r => {
             if (r) {
               try { _liqSaveCache('pendientes', r); } catch(_){}
               if (S.view === 'config' && S.cfgTab === 'personal') {
                 try { _cfgRenderMeCajeros(); } catch {}
               }
             }
-          }).catch(() => {});
+          }).catch(() => {}));
         } catch(_){}
       }
+      return Promise.allSettled(_pend);
     }, 30000);
   }
   function _finStopPolling() {
@@ -41412,7 +41433,7 @@ const MOS = (() => {
   let _liqEscHandler = null;
   function _liqStartPolling() {
     _liqStopPolling();
-    _liqPollInt = setInterval(() => {
+    _liqPollInt = MosVis.poll(() => {   // [perf D2] pausa oculta + guarda en vuelo
       const modal = document.getElementById('modalLiquidaciones');
       if (!modal || modal.classList.contains('hidden')) {
         _liqStopPolling();
@@ -41423,9 +41444,10 @@ const MOS = (() => {
       const _conf = document.getElementById('modalLiqConfirmar');
       if (_conf && !_conf.classList.contains('hidden')) return;
       // Silent refresh: re-fetch tab actual sin animación
-      liqLoadCurrent();
+      const _pL = [liqLoadCurrent()];
       // También refresh vetadas si está cargado
-      if (_liqState.vetadas) _liqCargarVetadas();
+      if (_liqState.vetadas) _pL.push(_liqCargarVetadas());
+      return Promise.allSettled(_pL);
     }, 30000);
     // [v2.41.72-B10] Escape key también para de polling sin esperar el check
     _liqEscHandler = (e) => {
@@ -47131,7 +47153,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     equipos.forEach(e => { if (e.mediaPath) _mgCargarFoto(e.nombre); });
     // si algún equipo está EN VIVO, refrescar su cuadro cada 2,5 s
     if (equipos.some(e => e.liveSeg > 0)) { if (_mgLiveTimer) clearInterval(_mgLiveTimer);
-      _mgLiveTimer = setInterval(() => { if (!document.getElementById('mgResguardo')) { clearInterval(_mgLiveTimer); _mgLiveTimer = null; return; } _mgRender(); }, 2500); }
+      _mgLiveTimer = MosVis.poll(() => { if (!document.getElementById('mgResguardo')) { clearInterval(_mgLiveTimer); _mgLiveTimer = null; return; } return _mgRender(); }, 2500, { sinBackoff: true }); }   // [perf D7] pausa oculta + guarda en vuelo (misma cadencia)
     else if (_mgLiveTimer) { clearInterval(_mgLiveTimer); _mgLiveTimer = null; }
   }
   let _mgLiveTimer = null;
@@ -47232,7 +47254,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     document.body.appendChild(ovl);
     _mgWallRefrescar();
     if (_mgWallTimer) clearInterval(_mgWallTimer);
-    _mgWallTimer = setInterval(() => { if (!document.getElementById('mgWallOvl')) { clearInterval(_mgWallTimer); _mgWallTimer = null; return; } _mgWallRefrescar(); }, 2500);
+    _mgWallTimer = MosVis.poll(() => { if (!document.getElementById('mgWallOvl')) { clearInterval(_mgWallTimer); _mgWallTimer = null; return; } return _mgWallRefrescar(); }, 2500, { sinBackoff: true });   // [perf D7] pausa oculta + guarda en vuelo
     toast('👁 Pared abierta — prendiendo cámaras de ' + equipos.length + ' equipo(s)', 'success', 3500);
   }
   async function _mgWallRefrescar() {

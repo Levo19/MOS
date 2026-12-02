@@ -18,7 +18,7 @@ var MosVis = (function () {
     var a0 = aborts;
     var fin = function () {
       r.busy = false;
-      if (aborts > a0) { r.mult = Math.min(r.mult * 2, Math.max(2, Math.ceil(120000 / r.ms))); r.nextOk = Date.now() + Math.min(120000, Math.max(r.ms * r.mult, 30000)); }
+      if (aborts > a0 && !r.sinBackoff) { r.mult = Math.min(r.mult * 2, Math.max(2, Math.ceil(120000 / r.ms))); r.nextOk = Date.now() + Math.min(120000, Math.max(r.ms * r.mult, 30000)); }
       else { r.mult = 1; r.nextOk = 0; }
     };
     var res;
@@ -38,9 +38,9 @@ var MosVis = (function () {
       });
     });
   }
-  function poll(fn, ms) {
+  function poll(fn, ms, opt) {
     iniciar();
-    var r = { fn: fn, ms: ms, busy: false, busySince: 0, skipped: false, nextOk: 0, mult: 1 };
+    var r = { fn: fn, ms: ms, busy: false, busySince: 0, skipped: false, nextOk: 0, mult: 1, sinBackoff: !!(opt && opt.sinBackoff) };
     r.id = setInterval(function () { tick(r, false); }, ms);
     recs[r.id] = r;
     return r.id;
