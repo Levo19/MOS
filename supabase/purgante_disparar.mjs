@@ -10,6 +10,12 @@
 //   DESARMAR / CANCELAR (vuelve a dormir; los que ya se purgaron no se re-purgan):
 //     node "C:/Users/ISO/ecosistema MOS/ProyectoMOS/supabase/purgante_disparar.mjs" --desarmar --apply
 //
+// ⚠ RUNBOOK (Fase 0 almacenamiento): MOS_PURGANTE_TOKEN es GLOBAL (lo leen MOS, ME y WH/MosGo
+//   desde el mismo origen levo19.github.io). Las versiones VIEJAS de esas apps siguen haciendo
+//   localStorage.clear() / caches.delete(todo) / unregister(todo): borrarían wh_queue, pending_sales
+//   y cachés ajenas. NO DISPARAR hasta que TODA la flota tenga la Fase 0 (MOS 2.44.80+, ME y WH con
+//   su purga acotada a claves/cachés/SW propios). Verificar versiones vivas antes de --apply.
+//
 // El token es el epoch en segundos del disparo: es monótono (siempre distinto del
 // anterior) y legible — dice CUÁNDO se ordenó la purga.
 import fs from 'fs';
