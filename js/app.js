@@ -15,10 +15,17 @@ const MOS = (() => {
   const _cs = (() => {
     const RX = /^(MOS_CAT_CACHE|mos_alm_.+|mos_prov_prods_cache|mos_ops_det_cache_v1|mos_cfg_.+|mos_fin_(?:pl|rango|resum)_.+|mos_liq_pendientes|mos_liq2_.+)$/;
     const mem = new Map();
-    let db = null, opening = null, muerto = false, lista = null;
+    let db = null, opening = null, muerto = false, lista = null, hidratando = false;
+    const tocadas = new Set();   // claves set/remove durante la hidratación: la hidratación NO las revierte
     const lsGet = (k) => { try { return localStorage.getItem(k); } catch (_) { return null; } };
     const lsDel = (k) => { try { localStorage.removeItem(k); } catch (_) {} };
-    const tsDe = (s) => { const m = /^\{"ts":(\d+)/.exec(String(s || '').slice(0, 40)); return m ? +m[1] : 0; };
+    // ts de una copia: casi todas son {"ts":N,...}; mos_prov_prods_cache es {idProv:{ts,data}} → máximo de sus entradas.
+    const tsDe = (s, k) => {
+      if (k === 'mos_prov_prods_cache') {
+        try { const o = JSON.parse(s) || {}; return Object.keys(o).reduce((m, id) => Math.max(m, +(o[id] && o[id].ts) || 0), 0); } catch (_) { return 0; }
+      }
+      const m = /^[{]"ts":([0-9]+)/.exec(String(s || '').slice(0, 40)); return m ? +m[1] : 0;
+    };
     function abrir() {
       if (db) return Promise.resolve(db);
       if (opening) return opening;
@@ -62,20 +69,37 @@ const MOS = (() => {
     }
     async function hidratar() {
       if (typeof indexedDB === 'undefined' || !indexedDB) { muerto = true; return; }
+      hidratando = true;
       try {
         const filas = await todo();
-        filas.forEach(([k, v]) => { if (RX.test(k) && typeof v === 'string' && !mem.has(k)) mem.set(k, v); });
+        filas.forEach(([k, v]) => { if (RX.test(k) && typeof v === 'string' && !mem.has(k) && !tocadas.has(k)) mem.set(k, v); });
         // Migración LS → IDB (solo claves de la lista). Orden: copiar → verificar → recién entonces removeItem.
         const ls = []; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i) || ''; if (RX.test(k)) ls.push(k); } } catch (_) {}
         for (const k of ls) {
           const v = lsGet(k);
           if (typeof v !== 'string') continue;
+          if (tocadas.has(k)) continue;                              // set/remove en curso: manda lo más reciente
           const actual = mem.get(k);
-          if (actual == null || tsDe(v) > tsDe(actual)) {            // LS más nueva (pestaña vieja escribió) → gana
-            try { await put(k, v); if ((await get1(k)) === v) { mem.set(k, v); lsDel(k); } } catch (_) { if (actual == null) mem.set(k, v); }
+          if (actual == null || tsDe(v, k) > tsDe(actual, k)) {      // LS más nueva (pestaña vieja escribió) → gana
+            try {
+              await put(k, v);
+              if (tocadas.has(k) || mem.get(k) !== actual) continue;   // alguien escribió/borró mientras tanto (su put va después del nuestro): no pisar memoria
+              if ((await get1(k)) === v && !tocadas.has(k)) { mem.set(k, v); lsDel(k); }
+            } catch (_) { if (actual == null && !tocadas.has(k) && !mem.has(k)) mem.set(k, v); }
           } else lsDel(k);                                           // IDB ya tiene una igual o más nueva
         }
       } catch (e) { muerto = true; console.warn('[cs] IndexedDB no disponible, se usa localStorage:', e && e.name); }
+      finally { hidratando = false; tocadas.clear(); }
+    }
+    function grabar(k, v) {
+      if (!RX.test(k)) { let ok = false; try { localStorage.setItem(k, v); ok = true; } catch (_) {} return { sync: ok, p: Promise.resolve(ok) }; }
+      mem.set(k, v);
+      if (hidratando) tocadas.add(k);
+      if (muerto) { const ok = !!_lsSetCache(k, v); return { sync: ok, p: Promise.resolve(ok) }; }
+      const p = put(k, v).then(() => { lsDel(k); return true; }).catch(() => {   // IDB falló → localStorage (Fase 0)
+        return mem.get(k) === v ? !!_lsSetCache(k, v) : false;
+      });
+      return { sync: true, p };
     }
     return {
       ruta: (k) => RX.test(String(k)),
@@ -88,18 +112,14 @@ const MOS = (() => {
         if (!RX.test(k)) return lsGet(k);
         return mem.has(k) ? mem.get(k) : lsGet(k);
       },
-      set(k, v) {
-        if (!RX.test(k)) { try { localStorage.setItem(k, v); return true; } catch (_) { return false; } }
-        mem.set(k, v);
-        if (muerto) return _lsSetCache(k, v);
-        put(k, v).then(() => lsDel(k)).catch(() => {                // IDB falló → localStorage (Fase 0)
-          if (mem.get(k) === v) _lsSetCache(k, v);
-        });
-        return true;
-      },
+      // set: síncrono (memoria al instante). setAsync: Promise<boolean> que resuelve true SOLO cuando el put a IDB
+      // (o el fallback a localStorage) quedó confirmado; false si falló o si otra escritura la reemplazó.
+      set(k, v) { const p = grabar(k, v); return p.sync; },
+      setAsync(k, v) { return grabar(k, v).p; },
       remove(k) {
         if (!RX.test(k)) { lsDel(k); return; }
         mem.delete(k); lsDel(k);
+        if (hidratando) tocadas.add(k);
         if (!muerto) del1(k).catch(() => {});
       },
       keys() { return Array.from(mem.keys()); },
@@ -410,6 +430,7 @@ const MOS = (() => {
     return _cs.lista(2000).then(_init0, _init0);
   }
   function _init0() {
+    try { _almHidratarTodos(); } catch (_) {}   // lee mos_alm_* de _cs: ya hidratado
     Chart.defaults.color = '#64748b';
     Chart.defaults.borderColor = '#1e293b';
     Chart.defaults.font.family = 'system-ui, -apple-system, sans-serif';
@@ -3249,8 +3270,8 @@ const MOS = (() => {
   // Guarda el caché con SU baseline y recién después mueve el baseline persistido.
   function _catPersistir(data, dts) {
     // el baseline persistido solo se mueve si el caché se guardó de verdad (cuota llena → no avanza)
-    const ok = _catSaveCache(data, dts || _catDeltaTs);
-    if (dts && ok) _catDeltaSetTs(dts);
+    // [Fase 1] el baseline avanza solo cuando el put a IDB (o el fallback a localStorage) se confirmó.
+    Promise.resolve(_catSaveCache(data, dts || _catDeltaTs)).then(ok => { if (dts && ok) _catDeltaSetTs(dts); }, () => {});
   }
   // [perf D5 · QA] Caché sembrado sin confirmar: chip visible hasta que un delta o un full tenga éxito.
   function _catStaleOk() {
@@ -3774,7 +3795,7 @@ const MOS = (() => {
   }
   function _catSaveCache(data, dts) {
     // [perf D5] 'dts' = baseline delta con el que se guardó este caché (permite arrancar caché+delta).
-    try { return _cs.set(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: dts || _catDeltaTs || null, data })); } catch { return false; }
+    try { return _cs.setAsync(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: dts || _catDeltaTs || null, data })); } catch { return Promise.resolve(false); }
   }
   // [perf D5] Caché con corte válido para delta: ≤24h y con baseline propio. (Los tombstones del server no se purgan.)
   function _catCacheConCorte() {
@@ -9176,8 +9197,7 @@ const MOS = (() => {
     el.classList.add('alm-flash');
   }
 
-  // Hidratar al cargar el script
-  _almHidratarTodos();
+  // [Fase 1] La hidratación de Almacén corre en _init0 (después de que _cs leyó IndexedDB), ya no al cargar el script.
 
   // ── ALMACÉN ─────────────────────────────────────────────────
   async function loadAlmacen(forceRefresh) {
