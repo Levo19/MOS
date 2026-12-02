@@ -3669,7 +3669,7 @@ const MOS = (() => {
   }
   function _catSaveCache(data, dts) {
     // [perf D5] 'dts' = baseline delta con el que se guardó este caché (permite arrancar caché+delta).
-    try { localStorage.setItem(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: dts || _catDeltaTs || null, data })); return true; } catch { return false; }
+    try { return _lsSetCache(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: dts || _catDeltaTs || null, data })); } catch { return false; }
   }
   // [perf D5] Caché con corte válido para delta: ≤24h y con baseline propio. (Los tombstones del server no se purgan.)
   function _catCacheConCorte() {
@@ -8970,7 +8970,7 @@ const MOS = (() => {
     } catch { return null; }
   }
   function _almSaveCache(key, data) {
-    try { localStorage.setItem(ALM_CACHE_PFX + key, JSON.stringify({ ts: Date.now(), data })); } catch {}
+    try { _lsSetCache(ALM_CACHE_PFX + key, JSON.stringify({ ts: Date.now(), data })); } catch {}
   }
   // Hidrata todos los caches en S.X al inicio del módulo + pinta lo que
   // pueda pintarse desde localStorage para que la primera vista no muestre
@@ -10803,7 +10803,7 @@ const MOS = (() => {
         });
         const total = Object.keys(limpio).length;
         if (total > 0) {
-          localStorage.setItem('mos_ops_det_cache_v1', JSON.stringify({
+          _lsSetCache('mos_ops_det_cache_v1', JSON.stringify({
             ts: Date.now(), data: limpio
           }));
         }
@@ -18264,7 +18264,7 @@ const MOS = (() => {
       const raw = localStorage.getItem(PROV_PRODS_CACHE_KEY);
       const all = raw ? JSON.parse(raw) : {};
       all[idProveedor] = { ts: Date.now(), data };
-      localStorage.setItem(PROV_PRODS_CACHE_KEY, JSON.stringify(all));
+      _lsSetCache(PROV_PRODS_CACHE_KEY, JSON.stringify(all));
     } catch {}
   }
   // Hidratar S.provProductos desde localStorage al inicio (todos los proveedores)
@@ -41243,7 +41243,27 @@ const MOS = (() => {
             const o = JSON.parse(localStorage.getItem(k) || '{}');
             if (!o.ts || Date.now() - o.ts > 7 * 864e5) kill.push(k); continue;
           }
-          if (/^mos_(liq_|alm_|pn_cache)/.test(k)) {                            // caches {ts}: 24h (agresivo: todas)
+          if (k.indexOf('mos_alm_') === 0) {                                    // [Fase 0] almacén: TTL de lectura 30 min
+            const o = JSON.parse(localStorage.getItem(k) || '{}');
+            if (agresivo || !o.ts || Date.now() - o.ts > 30 * 60 * 1000) kill.push(k); continue;
+          }
+          if (k === 'mos_ops_det_cache_v1') {                                   // [Fase 0] detalle ops: TTL de lectura 10 min
+            const o = JSON.parse(localStorage.getItem(k) || '{}');
+            if (agresivo || !o.ts || Date.now() - o.ts > 10 * 60 * 1000) kill.push(k); continue;
+          }
+          if (k === 'MOS_CAT_CACHE') {                                          // [Fase 0] catálogo: lectura 30 min, pero la siembra con delta (tanda D) lo usa hasta 24h
+            const o = JSON.parse(localStorage.getItem(k) || '{}');
+            if (agresivo || !o.ts || Date.now() - o.ts > 24 * 3600 * 1000) kill.push(k); continue;
+          }
+          if (k === 'mos_prov_prods_cache') {                                   // [Fase 0] por proveedor, TTL 30 min: podar entradas vencidas
+            const all = JSON.parse(localStorage.getItem(k) || '{}'); let quedan = 0, cambio = false;
+            Object.keys(all || {}).forEach(id => {
+              if (agresivo || !all[id] || !all[id].ts || Date.now() - all[id].ts > 30 * 60 * 1000) { delete all[id]; cambio = true; } else quedan++;
+            });
+            if (!quedan) kill.push(k); else if (cambio) localStorage.setItem(k, JSON.stringify(all));
+            continue;
+          }
+          if (/^mos_(liq_|pn_cache)/.test(k)) {                                 // caches {ts}: 24h (agresivo: todas)
             const o = JSON.parse(localStorage.getItem(k) || '{}');
             if (agresivo || !o.ts || Date.now() - o.ts > 864e5) kill.push(k); continue;
           }
@@ -41253,6 +41273,15 @@ const MOS = (() => {
     } catch(_) {}
     kill.forEach(k => { try { localStorage.removeItem(k); borradas++; } catch(_){} });
     return borradas;
+  }
+  // [Fase 0] setItem de cachés grandes regenerables: si hay QuotaExceeded libera SOLO las vencidas propias de MOS
+  //   (el janitor jamás toca claves de ME/WH) y reintenta UNA vez. Si igual falla no hace nada más: se regenera.
+  function _lsSetCache(key, val) {
+    try { localStorage.setItem(key, val); return true; }
+    catch (e) {
+      try { _lsJanitor(false); localStorage.setItem(key, val); return true; } catch (_) {}
+      return false;
+    }
   }
   try { setTimeout(() => { const n = _lsJanitor(false); if (n) console.info('[janitor] localStorage: ' + n + ' clave(s) viejas barridas'); }, 2500); } catch(_){}
 
