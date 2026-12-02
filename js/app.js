@@ -5,6 +5,107 @@ const MOS = (() => {
   // [quirúrgico 2026-07-19] Redondeo de dinero al acumular (regla del ecosistema: jamás
   // sumar flotantes crudos — 3×0.80 = 2.4000000000000004).
   const _money = (v) => Math.round(((+v || 0) + Number.EPSILON) * 100) / 100;
+  // ── [Almacenamiento Fase 1] Cachés grandes regenerables → IndexedDB ─────────────────────────
+  // MOS, ME y WH comparten el origen (≈5 MB de localStorage). Estas cachés viven en memoria (lectura SÍNCRONA, como
+  // antes) y se persisten en IndexedDB (base mos_idb, store kv). Guardamos el STRING tal cual (mismo formato que en
+  // localStorage → el código de alrededor no cambia). Si IDB no existe/falla (modo privado, Safari viejo) vuelve a
+  // localStorage con _lsSetCache. Claves fuera de la lista (sesión, borradores, carritos, preferencias) pasan directo.
+  // Migración única: LS → IDB, verifica con lectura y recién entonces removeItem. Convivencia con una pestaña 2.44.80
+  // que reescriba en LS: al arrancar se toma la copia más nueva (por ts) y se limpia la de LS.
+  const _cs = (() => {
+    const RX = /^(MOS_CAT_CACHE|mos_alm_.+|mos_prov_prods_cache|mos_ops_det_cache_v1|mos_cfg_.+|mos_fin_(?:pl|rango|resum)_.+|mos_liq_pendientes|mos_liq2_.+)$/;
+    const mem = new Map();
+    let db = null, opening = null, muerto = false, lista = null;
+    const lsGet = (k) => { try { return localStorage.getItem(k); } catch (_) { return null; } };
+    const lsDel = (k) => { try { localStorage.removeItem(k); } catch (_) {} };
+    const tsDe = (s) => { const m = /^\{"ts":(\d+)/.exec(String(s || '').slice(0, 40)); return m ? +m[1] : 0; };
+    function abrir() {
+      if (db) return Promise.resolve(db);
+      if (opening) return opening;
+      opening = new Promise((res, rej) => {
+        let req;
+        try { req = indexedDB.open('mos_idb', 1); } catch (e) { opening = null; return rej(e); }
+        req.onupgradeneeded = () => { try { if (!req.result.objectStoreNames.contains('kv')) req.result.createObjectStore('kv'); } catch (_) {} };
+        req.onsuccess = () => {
+          db = req.result; opening = null;
+          db.onclose = () => { db = null; };
+          db.onversionchange = () => { try { db.close(); } catch (_) {} db = null; };   // Safari/iOS: reabre en el próximo uso
+          res(db);
+        };
+        req.onerror = () => { opening = null; rej(req.error || new Error('idb open')); };
+        req.onblocked = () => { opening = null; rej(new Error('idb blocked')); };
+      });
+      return opening;
+    }
+    // Una operación sobre el store; si la conexión se perdió (InvalidStateError / cerrada) reabre y reintenta UNA vez.
+    function op(modo, fn, reintento) {
+      return abrir().then(d => new Promise((res, rej) => {
+        let tx, out;
+        try { tx = d.transaction('kv', modo); out = fn(tx.objectStore('kv')); }
+        catch (e) { return rej(e); }
+        tx.oncomplete = () => res(out && 'result' in out ? out.result : out);
+        tx.onerror = tx.onabort = () => rej(tx.error || new Error('idb tx'));
+      })).catch(e => {
+        if (!reintento && e && (e.name === 'InvalidStateError' || e.name === 'TransactionInactiveError' || /closing|closed/i.test(e.message || ''))) {
+          db = null; opening = null; return op(modo, fn, true);
+        }
+        throw e;
+      });
+    }
+    const put = (k, v) => op('readwrite', s => s.put(v, k));
+    const get1 = (k) => op('readonly', s => s.get(k));
+    const del1 = (k) => op('readwrite', s => s.delete(k));
+    function todo() {
+      return op('readonly', s => { const out = { result: [] }; const r = s.openCursor();
+        r.onsuccess = () => { const c = r.result; if (c) { out.result.push([c.key, c.value]); c.continue(); } };
+        return out; });
+    }
+    async function hidratar() {
+      if (typeof indexedDB === 'undefined' || !indexedDB) { muerto = true; return; }
+      try {
+        const filas = await todo();
+        filas.forEach(([k, v]) => { if (RX.test(k) && typeof v === 'string' && !mem.has(k)) mem.set(k, v); });
+        // Migración LS → IDB (solo claves de la lista). Orden: copiar → verificar → recién entonces removeItem.
+        const ls = []; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i) || ''; if (RX.test(k)) ls.push(k); } } catch (_) {}
+        for (const k of ls) {
+          const v = lsGet(k);
+          if (typeof v !== 'string') continue;
+          const actual = mem.get(k);
+          if (actual == null || tsDe(v) > tsDe(actual)) {            // LS más nueva (pestaña vieja escribió) → gana
+            try { await put(k, v); if ((await get1(k)) === v) { mem.set(k, v); lsDel(k); } } catch (_) { if (actual == null) mem.set(k, v); }
+          } else lsDel(k);                                           // IDB ya tiene una igual o más nueva
+        }
+      } catch (e) { muerto = true; console.warn('[cs] IndexedDB no disponible, se usa localStorage:', e && e.name); }
+    }
+    return {
+      ruta: (k) => RX.test(String(k)),
+      // Lista para leer: espera hidratación (máx. ms) para no bloquear el arranque si IDB se cuelga.
+      lista(ms) {
+        if (!lista) lista = hidratar();
+        return Promise.race([lista, new Promise(r => setTimeout(r, ms || 2000))]);
+      },
+      get(k) {
+        if (!RX.test(k)) return lsGet(k);
+        return mem.has(k) ? mem.get(k) : lsGet(k);
+      },
+      set(k, v) {
+        if (!RX.test(k)) { try { localStorage.setItem(k, v); return true; } catch (_) { return false; } }
+        mem.set(k, v);
+        if (muerto) return _lsSetCache(k, v);
+        put(k, v).then(() => lsDel(k)).catch(() => {                // IDB falló → localStorage (Fase 0)
+          if (mem.get(k) === v) _lsSetCache(k, v);
+        });
+        return true;
+      },
+      remove(k) {
+        if (!RX.test(k)) { lsDel(k); return; }
+        mem.delete(k); lsDel(k);
+        if (!muerto) del1(k).catch(() => {});
+      },
+      keys() { return Array.from(mem.keys()); },
+      _t: { mem, reset() { db = null; opening = null; } }
+    };
+  })();
   // ── STATE ────────────────────────────────────────────────────
   const SESSION_KEY = 'MOS_SESSION';
   let S = {
@@ -304,7 +405,11 @@ const MOS = (() => {
   }
 
   // ── INIT ────────────────────────────────────────────────────
+  // [Fase 1] init espera (máx. 2 s) la hidratación de cachés desde IndexedDB antes de la primera vista que las usa.
   function init() {
+    return _cs.lista(2000).then(_init0, _init0);
+  }
+  function _init0() {
     Chart.defaults.color = '#64748b';
     Chart.defaults.borderColor = '#1e293b';
     Chart.defaults.font.family = 'system-ui, -apple-system, sans-serif';
@@ -503,7 +608,7 @@ const MOS = (() => {
         tasks.push(API.get('getFinanzasDia', { fecha: hoy }).then(pl => {
           try {
             if (pl) pl._fechaStamp = hoy;
-            localStorage.setItem('mos_fin_pl_' + hoy, JSON.stringify({ ts: Date.now(), data: pl }));
+            _cs.set('mos_fin_pl_' + hoy, JSON.stringify({ ts: Date.now(), data: pl }));
             if (typeof _finPL !== 'undefined') _finPL = pl;
           } catch(_){}
         }).catch(() => null));
@@ -519,7 +624,7 @@ const MOS = (() => {
           const desde7 = (typeof _fechaOffset === 'function') ? _fechaOffset(hoy, -6) : null;
           if (desde7) {
             tasks.push(API.get('getFinanzasRango', { desde: desde7, hasta: hoy }).then(r => {
-              try { localStorage.setItem('mos_fin_rango_' + hoy, JSON.stringify({ ts: Date.now(), data: r })); } catch(_){}
+              try { _cs.set('mos_fin_rango_' + hoy, JSON.stringify({ ts: Date.now(), data: r })); } catch(_){}
             }).catch(() => null));
           }
         } catch(_){}
@@ -527,7 +632,7 @@ const MOS = (() => {
         // 4) Resumen Personal del Día (heavy) → cache mos_fin_resum_<hoy>
         // Solo si no hay cache reciente (<10 min) para no abusar.
         try {
-          const raw = localStorage.getItem('mos_fin_resum_' + hoy);
+          const raw = _cs.get('mos_fin_resum_' + hoy);
           let stale = true;
           if (raw) {
             const p = JSON.parse(raw);
@@ -535,7 +640,7 @@ const MOS = (() => {
           }
           if (stale) {
             tasks.push(API.get('getResumenTodosDia', { fecha: hoy }).then(r => {
-              try { localStorage.setItem('mos_fin_resum_' + hoy, JSON.stringify({ ts: Date.now(), data: r })); } catch(_){}
+              try { _cs.set('mos_fin_resum_' + hoy, JSON.stringify({ ts: Date.now(), data: r })); } catch(_){}
             }).catch(() => null));
           }
         } catch(_){}
@@ -1014,7 +1119,7 @@ const MOS = (() => {
       API.get('getPersonalDiaFast', { fecha: _fhoy }).then(r => {
         const arr = Array.isArray(r) ? r : ((r && r.data) || []);
         if (arr.length) {
-          try { localStorage.setItem('mos_fin_resum_' + _fhoy, JSON.stringify({ ts: Date.now(), data: arr })); } catch {}
+          try { _cs.set('mos_fin_resum_' + _fhoy, JSON.stringify({ ts: Date.now(), data: arr })); } catch {}
           _evalState.resumenes = arr;
           _evalState.fecha = _fhoy;
         }
@@ -3659,7 +3764,7 @@ const MOS = (() => {
 
   function _catLoadCache() {
     try {
-      const raw = localStorage.getItem(CAT_CACHE_KEY);
+      const raw = _cs.get(CAT_CACHE_KEY);
       if (!raw) return null;
       const obj = JSON.parse(raw);
       // TTL: 30 minutos
@@ -3669,12 +3774,12 @@ const MOS = (() => {
   }
   function _catSaveCache(data, dts) {
     // [perf D5] 'dts' = baseline delta con el que se guardó este caché (permite arrancar caché+delta).
-    try { return _lsSetCache(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: dts || _catDeltaTs || null, data })); } catch { return false; }
+    try { return _cs.set(CAT_CACHE_KEY, JSON.stringify({ ts: Date.now(), dts: dts || _catDeltaTs || null, data })); } catch { return false; }
   }
   // [perf D5] Caché con corte válido para delta: ≤24h y con baseline propio. (Los tombstones del server no se purgan.)
   function _catCacheConCorte() {
     try {
-      const raw = localStorage.getItem(CAT_CACHE_KEY);
+      const raw = _cs.get(CAT_CACHE_KEY);
       if (!raw) return null;
       const obj = JSON.parse(raw);
       if (!obj || !obj.ts || !obj.dts || !obj.data || Date.now() - obj.ts > 24 * 3600 * 1000) return null;
@@ -8962,7 +9067,7 @@ const MOS = (() => {
   const ALM_CACHE_TTL = 30 * 60 * 1000;  // 30 min — más que el periodo de refresh
   function _almLoadCache(key) {
     try {
-      const raw = localStorage.getItem(ALM_CACHE_PFX + key);
+      const raw = _cs.get(ALM_CACHE_PFX + key);
       if (!raw) return null;
       const p = JSON.parse(raw);
       if (Date.now() - (p.ts || 0) > ALM_CACHE_TTL) return null;
@@ -8970,7 +9075,7 @@ const MOS = (() => {
     } catch { return null; }
   }
   function _almSaveCache(key, data) {
-    try { _lsSetCache(ALM_CACHE_PFX + key, JSON.stringify({ ts: Date.now(), data })); } catch {}
+    try { _cs.set(ALM_CACHE_PFX + key, JSON.stringify({ ts: Date.now(), data })); } catch {}
   }
   // Hidrata todos los caches en S.X al inicio del módulo + pinta lo que
   // pueda pintarse desde localStorage para que la primera vista no muestre
@@ -9661,7 +9766,7 @@ const MOS = (() => {
     // completas con costos por guía). Al volver a la pestaña, vouchers
     // expanden instantáneo. TTL 10min.
     try {
-      const detRaw = localStorage.getItem('mos_ops_det_cache_v1');
+      const detRaw = _cs.get('mos_ops_det_cache_v1');
       if (detRaw) {
         const parsed = JSON.parse(detRaw);
         const ts = parsed?.ts || 0;
@@ -10803,7 +10908,7 @@ const MOS = (() => {
         });
         const total = Object.keys(limpio).length;
         if (total > 0) {
-          _lsSetCache('mos_ops_det_cache_v1', JSON.stringify({
+          _cs.set('mos_ops_det_cache_v1', JSON.stringify({
             ts: Date.now(), data: limpio
           }));
         }
@@ -18250,7 +18355,7 @@ const MOS = (() => {
   const PROV_PRODS_TTL = 30 * 60 * 1000; // 30 min
   function _provProdsLoadCache(idProveedor) {
     try {
-      const raw = localStorage.getItem(PROV_PRODS_CACHE_KEY);
+      const raw = _cs.get(PROV_PRODS_CACHE_KEY);
       if (!raw) return null;
       const all = JSON.parse(raw);
       const entry = all && all[idProveedor];
@@ -18261,16 +18366,16 @@ const MOS = (() => {
   }
   function _provProdsSaveCache(idProveedor, data) {
     try {
-      const raw = localStorage.getItem(PROV_PRODS_CACHE_KEY);
+      const raw = _cs.get(PROV_PRODS_CACHE_KEY);
       const all = raw ? JSON.parse(raw) : {};
       all[idProveedor] = { ts: Date.now(), data };
-      _lsSetCache(PROV_PRODS_CACHE_KEY, JSON.stringify(all));
+      _cs.set(PROV_PRODS_CACHE_KEY, JSON.stringify(all));
     } catch {}
   }
   // Hidratar S.provProductos desde localStorage al inicio (todos los proveedores)
   function _provProdsHidratarTodos() {
     try {
-      const raw = localStorage.getItem(PROV_PRODS_CACHE_KEY);
+      const raw = _cs.get(PROV_PRODS_CACHE_KEY);
       if (!raw) return;
       const all = JSON.parse(raw) || {};
       S.provProductos = S.provProductos || {};
@@ -23518,7 +23623,7 @@ const MOS = (() => {
 
   function _cfgLoadCache(key) {
     try {
-      const raw = localStorage.getItem(CFG_CACHE_PFX + key);
+      const raw = _cs.get(CFG_CACHE_PFX + key);
       if (!raw) return null;
       const p = JSON.parse(raw);
       if (Date.now() - (p.ts || 0) > CFG_CACHE_TTL) return null;
@@ -23526,7 +23631,7 @@ const MOS = (() => {
     } catch { return null; }
   }
   function _cfgSaveCache(key, data) {
-    try { localStorage.setItem(CFG_CACHE_PFX + key, JSON.stringify({ ts: Date.now(), data })); } catch {}
+    try { _cs.set(CFG_CACHE_PFX + key, JSON.stringify({ ts: Date.now(), data })); } catch {}
   }
 
   // Hidrata cfgData desde localStorage (instantáneo)
@@ -24872,7 +24977,7 @@ const MOS = (() => {
     if (w) return String(w.rol || '').toLowerCase();
     const { grupos } = { grupos: null }; // cajeros: buscar en cache liviano
     try {
-      const raw = localStorage.getItem('mos_liq_pendientes');
+      const raw = _cs.get('mos_liq_pendientes');
       const per = raw ? (JSON.parse(raw).data || {}).personal : null;
       const c = (per || []).find(x => _normNombre(x.nombre) === n);
       if (c) return String(c.rol || 'cajero').toLowerCase();
@@ -27830,7 +27935,7 @@ const MOS = (() => {
   function _cfgCajerosData() {
     let pendientes = null;
     try {
-      const raw = localStorage.getItem('mos_liq_pendientes');
+      const raw = _cs.get('mos_liq_pendientes');
       if (raw) { const p = JSON.parse(raw); pendientes = p && p.data; }
     } catch {}
     let cajeros = (pendientes && Array.isArray(pendientes.personal))
@@ -41230,48 +41335,49 @@ const MOS = (() => {
     const hoy = (function(){ try { return new Date().toISOString().slice(0, 10); } catch(_) { return ''; } })();
     const kill = [];
     try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i) || '';
+      const _ks = new Set(_cs.keys());                                         // [Fase 1] claves en IndexedDB (memoria) + localStorage
+      for (let i = 0; i < localStorage.length; i++) _ks.add(localStorage.key(i) || '');
+      for (const k of _ks) {
         try {
           const mFecha = k.match(/^mos_(?:fin_pl_|fin_rango_|fin_resum_|evals_)(\d{4}-\d{2}-\d{2})$/);
           if (mFecha) { if (mFecha[1] !== hoy) kill.push(k); continue; }        // fechadas: solo vive la de HOY
           if (k.indexOf('mos_costos_aplicada_') === 0) {                        // latch por guía: 30 días
-            const ts = parseInt(localStorage.getItem(k), 10) || 0;
+            const ts = parseInt(_cs.get(k), 10) || 0;
             if (Date.now() - ts > 30 * 864e5) kill.push(k); continue;
           }
           if (k.indexOf('mos_p2_draft_') === 0) {                               // borrador P2: 7 días
-            const o = JSON.parse(localStorage.getItem(k) || '{}');
+            const o = JSON.parse(_cs.get(k) || '{}');
             if (!o.ts || Date.now() - o.ts > 7 * 864e5) kill.push(k); continue;
           }
           if (k.indexOf('mos_alm_') === 0) {                                    // [Fase 0] almacén: TTL de lectura 30 min
-            const o = JSON.parse(localStorage.getItem(k) || '{}');
+            const o = JSON.parse(_cs.get(k) || '{}');
             if (agresivo || !o.ts || Date.now() - o.ts > 30 * 60 * 1000) kill.push(k); continue;
           }
           if (k === 'mos_ops_det_cache_v1') {                                   // [Fase 0] detalle ops: TTL de lectura 10 min
-            const o = JSON.parse(localStorage.getItem(k) || '{}');
+            const o = JSON.parse(_cs.get(k) || '{}');
             if (agresivo || !o.ts || Date.now() - o.ts > 10 * 60 * 1000) kill.push(k); continue;
           }
           if (k === 'MOS_CAT_CACHE') {                                          // [Fase 0] catálogo: lectura 30 min, pero la siembra con delta (tanda D) lo usa hasta 24h
-            const o = JSON.parse(localStorage.getItem(k) || '{}');
+            const o = JSON.parse(_cs.get(k) || '{}');
             if (agresivo || !o.ts || Date.now() - o.ts > 24 * 3600 * 1000) kill.push(k); continue;
           }
           if (k === 'mos_prov_prods_cache') {                                   // [Fase 0] por proveedor, TTL 30 min: podar entradas vencidas
-            const all = JSON.parse(localStorage.getItem(k) || '{}'); let quedan = 0, cambio = false;
+            const all = JSON.parse(_cs.get(k) || '{}'); let quedan = 0, cambio = false;
             Object.keys(all || {}).forEach(id => {
               if (agresivo || !all[id] || !all[id].ts || Date.now() - all[id].ts > 30 * 60 * 1000) { delete all[id]; cambio = true; } else quedan++;
             });
-            if (!quedan) kill.push(k); else if (cambio) localStorage.setItem(k, JSON.stringify(all));
+            if (!quedan) kill.push(k); else if (cambio) _cs.set(k, JSON.stringify(all));
             continue;
           }
           if (k === 'mos_liq_pendientes' || /^mos_(liq2_|pn_cache)/.test(k)) {   // solo cachés reales; mos_liq_seleccion / mos_liq_filtro_personas son trabajo del usuario: NUNCA                                 // caches {ts}: 24h (agresivo: todas)
-            const o = JSON.parse(localStorage.getItem(k) || '{}');
+            const o = JSON.parse(_cs.get(k) || '{}');
             if (agresivo || !o.ts || Date.now() - o.ts > 864e5) kill.push(k); continue;
           }
           if (agresivo && (k === 'mos_ops_det_cache_v1' || k === 'MOS_CAT_CACHE')) kill.push(k);   // re-descargables
         } catch(_) { kill.push(k); }                                            // valor corrupto → fuera
       }
     } catch(_) {}
-    kill.forEach(k => { try { localStorage.removeItem(k); borradas++; } catch(_){} });
+    kill.forEach(k => { try { _cs.remove(k); borradas++; } catch(_){} });
     return borradas;
   }
   // [Fase 0] Escritura de claves CRÍTICAS (MOS_SESSION, mos_prov_carritos, mos_p2_draft_*): no se pierden en silencio.
@@ -41317,6 +41423,7 @@ const MOS = (() => {
 
   // localStorage safe: si revienta el quota, barre agresivo y REINTENTA; toast solo si aún falla
   function _liqLsSet(key, val) {
+    if (_cs.ruta(key)) return _cs.set(key, val);       // [Fase 1] cachés regenerables a IndexedDB (fallback localStorage)
     try { localStorage.setItem(key, val); return true; }
     catch(e) {
       try {
@@ -41408,11 +41515,11 @@ const MOS = (() => {
     try {
       API.get('getLiquidacionesPendientes', {}).then(r => {
         const arr = Array.isArray(r) ? r : ((r && r.data) || []);
-        try { localStorage.setItem('mos_liq2_pendientes', JSON.stringify({ ts: Date.now(), data: arr })); } catch(_){}
+        try { _cs.set('mos_liq2_pendientes', JSON.stringify({ ts: Date.now(), data: arr })); } catch(_){}
       }).catch(() => {});
       API.get('getLiquidacionesPagadas', {}).then(r => {
         const arr = Array.isArray(r) ? r : ((r && r.data) || []);
-        try { localStorage.setItem('mos_liq2_pagadas', JSON.stringify({ ts: Date.now(), data: arr })); } catch(_){}
+        try { _cs.set('mos_liq2_pagadas', JSON.stringify({ ts: Date.now(), data: arr })); } catch(_){}
       }).catch(() => {});
     } catch(_){}
     Promise.all([
@@ -41474,7 +41581,7 @@ const MOS = (() => {
   function _liqCacheKey(tab) { return _LIQ_CACHE_PFX + tab; }
   function _liqCacheLoad(tab) {
     try {
-      const raw = localStorage.getItem(_liqCacheKey(tab));
+      const raw = _cs.get(_liqCacheKey(tab));
       if (!raw) return null;
       const p = JSON.parse(raw);
       if (Date.now() - (p.ts || 0) > _LIQ_CACHE_TTL) return null;
@@ -41487,8 +41594,8 @@ const MOS = (() => {
   }
   function _liqCacheClear() {
     try {
-      localStorage.removeItem(_liqCacheKey('pendientes'));
-      localStorage.removeItem(_liqCacheKey('pagadas'));
+      _cs.remove(_liqCacheKey('pendientes'));
+      _cs.remove(_liqCacheKey('pagadas'));
     } catch(_){}
   }
 
@@ -42280,7 +42387,7 @@ const MOS = (() => {
       });
       toast(`💸 Vetada · ${_liqFmtFechaCortaSafe(fecha)}`, 'info', 2500);
       // [B15] Invalidar cache cruzado de Finanzas
-      try { localStorage.removeItem('mos_fin_resum_' + fecha); } catch(_){}
+      try { _cs.remove('mos_fin_resum_' + fecha); } catch(_){}
       if (S.view === 'finanzas' && typeof finCargar === 'function') {
         try { finCargar({ animate: false, _silent: true }); } catch(_){}
       }
@@ -42323,7 +42430,7 @@ const MOS = (() => {
       // [B5] Invalidar TODOS los caches + forzar refresh pendientes para que
       // la persona desvetada vuelva a aparecer al instante (sin esperar polling).
       try { _liqCacheClear(); } catch(_){}
-      try { localStorage.removeItem('mos_fin_resum_' + fecha); } catch(_){}
+      try { _cs.remove('mos_fin_resum_' + fecha); } catch(_){}
       try { liqLoadCurrent(); } catch(_){}
       // [B14] Notificar a Finanzas si está abierto
       if (S.view === 'finanzas' && typeof finCargar === 'function') {
@@ -42489,7 +42596,7 @@ const MOS = (() => {
               }
             }
             // [B14] Notificar a Finanzas si está abierto + invalidar su cache
-            try { localStorage.removeItem('mos_fin_resum_' + fecha); } catch(_){}
+            try { _cs.remove('mos_fin_resum_' + fecha); } catch(_){}
             if (S.view === 'finanzas' && typeof finCargar === 'function') {
               try { finCargar({ animate: false, _silent: true }); } catch(_){}
             }
@@ -43505,7 +43612,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
       // Invalidar cache Liq + Finanzas para forzar fetch fresco
       try { _liqCacheClear(); } catch(_){}
       if (fechaAfectada) {
-        try { localStorage.removeItem('mos_fin_resum_' + fechaAfectada); } catch(_){}
+        try { _cs.remove('mos_fin_resum_' + fechaAfectada); } catch(_){}
       }
       // Refresh ambas listas en bg
       await liqLoadCurrent();
@@ -44380,7 +44487,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     if (!p) return;
     let ev = null;
     try {
-      const raw = localStorage.getItem('mos_fin_resum_' + fecha);
+      const raw = _cs.get('mos_fin_resum_' + fecha);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed.data)) {
@@ -44437,7 +44544,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
         // Liq pendientes lo leemos del cache si está
         let liqPend = 0;
         try {
-          const raw = localStorage.getItem('mos_liq2_pendientes');
+          const raw = _cs.get('mos_liq2_pendientes');
           if (raw) {
             const p = JSON.parse(raw);
             liqPend = ((p.data && p.data.length) || 0);
@@ -44855,7 +44962,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     const cont = document.getElementById('finPersonalList');
     const f = fecha || (cont && cont.dataset.fecha) ||
               new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
-    try { localStorage.removeItem('mos_fin_resum_' + f); } catch {}
+    try { _cs.remove('mos_fin_resum_' + f); } catch {}
     try { localStorage.removeItem('mos_evals_' + f); } catch {}
     let arr = [];
     try {
@@ -44863,7 +44970,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
       arr = Array.isArray(fresh) ? fresh : ((fresh && fresh.data) || []);
     } catch (_) { return; }
     if (!arr.length) return;
-    try { localStorage.setItem('mos_fin_resum_' + f, JSON.stringify({ ts: Date.now(), data: arr })); } catch {}
+    try { _cs.set('mos_fin_resum_' + f, JSON.stringify({ ts: Date.now(), data: arr })); } catch {}
     try { _evalState.resumenes = arr; } catch (_) {}
     if (cont && _finPL) { cont.dataset._lastHtml = ''; _finRenderPersonal(_finPL, f); }
   }
@@ -44914,7 +45021,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     const cacheKey = 'mos_fin_resum_' + fecha;
     let cachedResumenes = null;
     try {
-      const raw = localStorage.getItem(cacheKey);
+      const raw = _cs.get(cacheKey);
       if (raw) {
         const pCache = JSON.parse(raw);
         if (Date.now() - (pCache.ts || 0) < 30 * 60 * 1000) cachedResumenes = pCache.data;
@@ -45127,7 +45234,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     API.get('getPersonalDiaFast', { fecha: fecha }).then(resumenes => {
       if (cont.dataset.fecha !== fecha) return; // ya no estamos en esta fecha
       const arr = Array.isArray(resumenes) ? resumenes : ((resumenes && resumenes.data) || []);
-      try { localStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), data: arr })); } catch {}
+      try { _cs.set(cacheKey, JSON.stringify({ ts: Date.now(), data: arr })); } catch {}
       // [ext] cargar duplicados (mismo nombre en >1 zona hoy) para el chip 🔗; re-pinta una vez si hay.
       try {
         API.accesosDuplicados && API.accesosDuplicados({ fecha }).then(d => {
@@ -45591,7 +45698,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
         const resKey = 'mos_fin_resum_' + fecha;
         let ev = null;
         try {
-          const raw = localStorage.getItem(resKey);
+          const raw = _cs.get(resKey);
           if (raw) {
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed.data)) {
@@ -45662,14 +45769,14 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
       // Invalidar cache local del Personal Día y Liquidaciones
       try {
         const resKey = 'mos_fin_resum_' + fecha;
-        const raw = localStorage.getItem(resKey);
+        const raw = _cs.get(resKey);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed.data)) {
             parsed.data.forEach(rr => {
               if (rr.idPersonal === idPersonal) rr.vetada = true;
             });
-            localStorage.setItem(resKey, JSON.stringify(parsed));
+            _cs.set(resKey, JSON.stringify(parsed));
           }
         }
       } catch(_){}
@@ -45783,7 +45890,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
         // Si el cache tiene resumen con totalDia, usarlo
         const resKey = 'mos_fin_resum_' + fecha;
         try {
-          const raw = localStorage.getItem(resKey);
+          const raw = _cs.get(resKey);
           if (raw) {
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed.data)) {
@@ -45875,14 +45982,14 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
       // Invalidar cache local
       try {
         const resKey = 'mos_fin_resum_' + fecha;
-        const raw = localStorage.getItem(resKey);
+        const raw = _cs.get(resKey);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed.data)) {
             parsed.data.forEach(rr => {
               if (rr.idPersonal === idPersonal) rr.vetada = false;
             });
-            localStorage.setItem(resKey, JSON.stringify(parsed));
+            _cs.set(resKey, JSON.stringify(parsed));
           }
         }
       } catch(_){}
@@ -49389,7 +49496,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     const p = API.get('getResumenTodosDia', { fecha }).then(fresh => {
       if (Array.isArray(fresh) && fresh.length) {
         _evalState.resumenes = fresh;
-        try { localStorage.setItem('mos_fin_resum_' + fecha, JSON.stringify({ ts: Date.now(), data: fresh })); } catch (_) {}
+        try { _cs.set('mos_fin_resum_' + fecha, JSON.stringify({ ts: Date.now(), data: fresh })); } catch (_) {}
         return fresh;
       }
       return null;
@@ -49416,7 +49523,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     let r = (_evalState.resumenes || []).find(x => x.idPersonal === idPersonal);
     if (!r) {
       try {
-        const raw = localStorage.getItem('mos_fin_resum_' + _evalState.fecha);
+        const raw = _cs.get('mos_fin_resum_' + _evalState.fecha);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed && parsed.data)) {
@@ -50641,7 +50748,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
         const f = r.fecha || _evalState.fecha;
         // Persistir cambios optimistas en cache local
         try {
-          localStorage.setItem('mos_fin_resum_' + f, JSON.stringify({ ts: Date.now(), data: _evalState.resumenes }));
+          _cs.set('mos_fin_resum_' + f, JSON.stringify({ ts: Date.now(), data: _evalState.resumenes }));
         } catch {}
         if (typeof _finPL !== 'undefined' && _finPL && typeof _finRenderPersonal === 'function') {
           const cont = $('finPersonalList');
@@ -50690,7 +50797,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
         try { _liqCacheClear(); } catch(_){}
         try { const _mL = $('modalLiquidaciones'); if (_mL && !_mL.classList.contains('hidden')) liqLoadCurrent(); } catch(_){}
         // Background: refresh con datos frescos del backend
-        try { localStorage.removeItem('mos_fin_resum_' + f); } catch {}
+        try { _cs.remove('mos_fin_resum_' + f); } catch {}
         try { localStorage.removeItem('mos_evals_' + f); } catch {}
         refreshEvaluacion().catch(() => {});
         API.get('getPersonalDiaFast', { fecha: f, _refresh: 'true' })
@@ -50698,7 +50805,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
             const arr = Array.isArray(fresh) ? fresh : ((fresh && fresh.data) || []);
             if (arr.length && typeof _finPL !== 'undefined' && _finPL) {
               _evalState.resumenes = arr;
-              try { localStorage.setItem('mos_fin_resum_' + f, JSON.stringify({ ts: Date.now(), data: arr })); } catch {}
+              try { _cs.set('mos_fin_resum_' + f, JSON.stringify({ ts: Date.now(), data: arr })); } catch {}
               const cont = $('finPersonalList');
               if (cont) cont.dataset._lastHtml = '';
               if (typeof _finRenderPersonal === 'function') _finRenderPersonal(_finPL, f);
