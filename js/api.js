@@ -1591,6 +1591,36 @@ const API = (() => {
     return r;
   }
 
+  // [sin-transform] Miniatura hecha en el NAVEGADOR y subida al lado del original (<ruta>.mini), en vez de
+  // pedirla al transformador de Supabase (se cobra por imagen). 200px lado mayor, WebP (JPEG donde el navegador no lo genera): cubre las listas.
+  // Es "mejor esfuerzo": no se espera y nunca hace fallar la subida; si falta, la vista usa el original.
+  async function _subirMiniatura(bucket, path, bin, mime, token) {
+    try {
+      const src = URL.createObjectURL(new Blob([bin], { type: mime || 'image/jpeg' }));
+      let blob;
+      try {
+        const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+        const w0 = img.naturalWidth, h0 = img.naturalHeight;
+        if (!w0 || !h0) return;
+        const esc = Math.min(1, 200 / Math.max(w0, h0));
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(w0 * esc)); cv.height = Math.max(1, Math.round(h0 * esc));
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+        ctx.drawImage(img, 0, 0, cv.width, cv.height);
+        const aBlob = t => new Promise(r => cv.toBlob(r, t, 0.6));
+        blob = await aBlob('image/webp');
+        if (!blob || blob.type !== 'image/webp') blob = await aBlob('image/jpeg');   // Safari devuelve PNG
+      } finally { URL.revokeObjectURL(src); }
+      if (!blob) return;
+      await _sbFetchTimeout(`${_SB_URL}/storage/v1/object/${bucket}/${path}.mini`, {
+        method: 'POST',
+        headers: { 'apikey': _SB_ANON, 'Authorization': 'Bearer ' + token, 'Content-Type': blob.type, 'cache-control': 'public, max-age=31536000, immutable' },
+        body: blob
+      }, 20000);
+    } catch (_) { /* sin miniatura: la vista cae al original */ }
+  }
+
   // [CATÁLOGO DELETE-SAFE] Sube la foto de un producto a Supabase Storage (bucket 'producto-fotos', máxima
   // calidad). Réplica EXACTA del patrón probado de WH (_subirFotoStorage). path: productos/<skuBase>/<archivo>.
   // Nombre DETERMINÍSTICO por skuBase → un reintento sobreescribe el MISMO path (no acumula basura) y reusa la
@@ -1623,16 +1653,17 @@ const API = (() => {
       const body = await res.json().catch(() => null);
       const bodyCode = parseInt((body && body.statusCode), 10) || res.status;
       if (bodyCode === 409 || (body && /duplicate/i.test(String(body.error || '')))) {
-        return { ok: true, path, url: `${_SB_URL}/storage/v1/object/public/producto-fotos/${path}`, preview: `${_SB_URL}/storage/v1/render/image/public/producto-fotos/${path}?width=800&height=800&resize=contain&quality=80` };
+        return { ok: true, path, url: `${_SB_URL}/storage/v1/object/public/producto-fotos/${path}`, preview: `${_SB_URL}/storage/v1/object/public/producto-fotos/${path}` };
       }
       const err = new Error('storage upload ' + bodyCode + (body && body.message ? ': ' + body.message : ''));
       if (bodyCode >= 400 && bodyCode < 500 && bodyCode !== 429) err.permanente = true;
       throw err;
     }
+    if (!path.startsWith('productos/_config')) _subirMiniatura('producto-fotos', path, bin, mime, token);
     return {
       ok: true, path,
       url:     `${_SB_URL}/storage/v1/object/public/producto-fotos/${path}`,
-      preview: `${_SB_URL}/storage/v1/render/image/public/producto-fotos/${path}?width=800&height=800&resize=contain&quality=80`
+      preview: `${_SB_URL}/storage/v1/object/public/producto-fotos/${path}`
     };
   }
 
@@ -2726,6 +2757,7 @@ const API = (() => {
         const body = await res.json().catch(() => null);
         throw new Error('storage ' + res.status + (body && body.message ? ': ' + body.message : ''));
       }
+      _subirMiniatura('producto-fotos', path, bin, mime, token);
       const url = `${_SB_URL}/storage/v1/object/public/producto-fotos/${path}`;
       const r = await _sbRpcMOS('guia_set_foto', { p: { idGuia, url, usuario: p.usuario || '' } }, 'wh');
       if (r == null) throw new Error('sin token para actualizar la guía');
