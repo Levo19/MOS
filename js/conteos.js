@@ -161,7 +161,7 @@ return { MARCAS, marcaGuias, resumenHoja };
 })();
 const V = (() => {
 // LA PANTALLA DEL JEFE, dentro de MOS. Se carga solo al abrirla. Todo lo que muestra viene de la base; aquí no hay productos, enlaces ni nombres.
-// Con Zona 1 y Almacén. Las partes marcadas son del corte: mos-b33/hacer.mjs las quita y mos-c33/hacer.mjs las deja.
+// Con Zona 1 y Almacén. Las partes marcadas son del corte: mos-b4/hacer.mjs las quita y mos-c35/hacer.mjs las deja.
 //   Conteos.abrir({ rpc, sesion, zona })      rpc(funcion, datos) -> respuesta o null si no hay conexión
 const LLAVE = 'mos_conteos_llave';
 const ESTILO = `#cnt{position:fixed;inset:0;z-index:45;background:#0b1220;color:#e2e8f0;overflow-y:auto;overscroll-behavior:contain;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}#cnt *{box-sizing:border-box}#cnt button,#cnt input,#cnt select{font-family:inherit}#cnt p{margin:0}
@@ -171,7 +171,7 @@ const ESTILO = `#cnt{position:fixed;inset:0;z-index:45;background:#0b1220;color:
 #cnt button.pri{background:#ffd700;border-color:#ffd700;color:#1a1400;font-weight:700}#cnt button:disabled{opacity:.5}#cnt button.an{width:100%;margin-top:10px}
 #cnt .f{display:block;width:100%;text-align:left;margin:0 0 8px;padding:12px;background:#131c2e;border-radius:12px;border:1px solid #243049}#cnt .f b{color:#fff;overflow-wrap:anywhere}#cnt .f .l{display:flex;gap:12px;justify-content:space-between;align-items:flex-start}
 #cnt .d{white-space:nowrap;font-weight:700;font-size:17px}#cnt .fa{color:#fca5a5}#cnt .so{color:#fcd34d}#cnt .ok{color:#86efac}#cnt .nota{color:#fcd34d;font-size:14px;margin:6px 0 0}
-#cnt ul{list-style:none;margin:0;padding:0}#cnt li.m{display:flex;gap:10px;padding:8px 0;border-top:1px solid #243049}#cnt li.m span{flex:1;min-width:0}#cnt .tabs{display:flex;gap:8px;overflow-x:auto;margin:14px 0;scrollbar-width:none}#cnt .tabs button{white-space:nowrap}#cnt .tabs [aria-pressed=true]{background:#ffd700;color:#1a1400;border-color:#ffd700;font-weight:700}
+#cnt ul{list-style:none;margin:0;padding:0}#cnt li.m{display:flex;gap:10px;padding:8px 0;border-top:1px solid #243049}#cnt li.m span{flex:1;min-width:0}#cnt .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}#cnt .tabs button{white-space:nowrap}#cnt .tabs [aria-pressed=true]{background:#ffd700;color:#1a1400;border-color:#ffd700;font-weight:700}
 #cnt input,#cnt select{width:100%;min-height:50px;border-radius:12px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:18px;padding:8px 12px;margin-top:6px}#cnt label{display:block;margin-top:14px}#cnt .err{color:#fca5a5;min-height:22px;margin:8px 0}#cnt .av{background:#3b2a0a;border:1px solid #a16207;border-radius:12px;padding:10px 12px;margin:10px 0}
 #cnt .op{display:flex;gap:10px;align-items:center;padding:10px 0}#cnt .op input{width:22px;min-height:22px;margin:0;flex:none}#cnt .en{user-select:all;overflow-wrap:anywhere;background:#0f172a;border:1px dashed #475569;border-radius:12px;padding:12px}
 #cnt .z{width:100%;min-height:78px;margin-top:12px;font-size:20px;font-weight:700;flex-direction:column}#cnt .z small{font-weight:400;font-size:15px;color:#94a3b8}#cnt .dos{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}#cnt .lk{background:none;border:0;color:#94a3b8;text-decoration:underline;width:100%;margin-top:14px}
@@ -218,10 +218,8 @@ function crear({ C, J, Z, doc = document, deposito = localStorage, ventana = win
     const y = raiz.scrollTop; if (op.zona !== 'ZONA-02') return pintaHoja(); if (en === 'producto') { const r = PEST.flatMap(([k]) => R[k]).find((x) => x.p.k === sel); if (r) { producto(r); raiz.scrollTop = y; return; } en = 'lista'; }
     const u = R.ultimo, n = R[pest];
     pinta(cab('Conteo ' + (NOMBRES[D.zona] ?? D.zona), '<button class="pri" data-a="enlaces">Enviar enlace</button>') + `<p class="sub">${R.contados} de ${R.total} contados${u ? '. Último: ' + h(u.quien || 'sin nombre') + ', ' + cuando(u.hora, D.ahora) : ''}</p>` + (aviso ? `<p class="av" role="status">${h(aviso)}</p>` : '') + (D.activo ? '' : '<p class="av">El conteo está apagado: por ahora nadie puede contar.</p>')
-       + `<div class="tabs">${PEST.map(([k, t]) => `<button data-p="${k}" aria-pressed="${k === pest}">${t} (${R[k].length})</button>`).join('')}</div>` + (pest === 'primero' && n.length ? '<p class="sub">Todavía no hay un conteo anterior para comparar.</p>' : '') + (n.length ? n.map(fila).join('') : `<p class="sub">${pest === 'no' ? 'Todo lo contado cuadra.' : 'No hay productos aquí.'}</p>`)); centra(); raiz.scrollTop = y;
+       + `<div class="tabs">${PEST.map(([k, t]) => `<button data-p="${k}" aria-pressed="${k === pest}">${t} (${R[k].length})</button>`).join('')}</div>` + (pest === 'primero' && n.length ? '<p class="sub">Todavía no hay un conteo anterior para comparar.</p>' : '') + (n.length ? n.map(fila).join('') : `<p class="sub">${pest === 'no' ? 'Todo lo contado cuadra.' : 'No hay productos aquí.'}</p>`)); raiz.scrollTop = y;
   }
-  /** La pestaña elegida queda a la vista moviendo solo la fila de pestañas. Con scrollIntoView se movía también la lista. */
-  const centra = () => { const b = $('.tabs [aria-pressed=true]'), c = b?.parentElement; if (c) c.scrollLeft = b.offsetLeft - c.offsetLeft - (c.clientWidth - b.offsetWidth) / 2; };
   const quita = (r) => `<button class="an" data-quitar="${h(r.c.id)}">Quitar lo que contó ${h(r.c.quien || 'Sin nombre')}</button>`;
   /** Lo que se acaba de quitar, con «Deshacer» por 10 segundos. */
   const barra = () => { const d = deshace; if (aviso && (en === 'producto' || en === 'linea')) return `<p class="av" role="status">${h(aviso)}</p>`; if (!d || d.zona !== op.zona || d.sel !== sel || Date.now() > d.fin) return ''; return `<div class="av" role="status"><p>Se quitó lo de <b>${h(d.n)}</b>: ${d.cant}. No se borró: queda anotado.</p><button class="an" data-a="devolver">Deshacer</button></div>`; };
@@ -265,7 +263,7 @@ function crear({ C, J, Z, doc = document, deposito = localStorage, ventana = win
       + (vivo ? `<p class="sub">Abierto ${cuando(o.abierta, D.ahora)}. ${R.contados.length} de ${R.total} contados${u ? '. Último: ' + h(u.quien) + ', ' + cuando(u.hora, D.ahora) : ''}</p>${''}`
         : `<p class="sub">${o ? 'El último conteo se cerró ' + cuando(o.cerrada, D.ahora) + '.' : 'Todavía no se ha contado aquí.'}</p><button class="pri an" data-a="abrir">Abrir conteo nuevo</button>${''}`)
       + (o ? `<div class="tabs">${PESTH.filter(([k]) => k === 'contados' || k === 'sin' || R[k].length).map(([k, t]) => `<button data-h="${k}" aria-pressed="${k === pesth}">${t} (${R[k].length})</button>`).join('')}</div><input id="cbu" type="search" placeholder="Buscar por nombre" aria-label="Buscar" value="${h(busca)}"><div id="cli" style="margin-top:12px">${listaHoja()}</div>` : '') + (vivo ? `<button class="lk" data-a="cerrar">${'Cerrar conteo'}</button>` : ''));
-    rearma(); centra(); raiz.scrollTop = y; if (foco2) { const i = $('#cbu'); i.focus(); i.setSelectionRange(busca.length, busca.length); }
+    rearma(); raiz.scrollTop = y; if (foco2) { const i = $('#cbu'); i.focus(); i.setSelectionRange(busca.length, busca.length); }
   }
   async function traeEnlaces() { const x = await pide('z2_conteo_jefe_hoja', { que: 'enlaces' }); if (!raiz || en !== 'enlaces') return false; if (x.ok) { E = x; return true; } if (x.error === 'PIN') { deposito.removeItem(LLAVE); pin(); } else if (!E) pinta(cab('Enviar enlace') + `<p class="av">${h(dice(x))}</p>`); return false; }
   /** Los enlaces y los celulares son solo los de esta zona. */
