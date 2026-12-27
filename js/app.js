@@ -949,6 +949,7 @@ const MOS = (() => {
         }
         $('loginOverlay')?.classList.add('hidden');
         _pinChecking = false;
+        _conteosConPin(userId, pin, S.session?.rol);
       } catch(e) {
         toast('Error: ' + e.message, 'error');
         _pinErrorAnim();
@@ -986,6 +987,7 @@ const MOS = (() => {
         try { _mosVerificarHorarioMioInterval(); } catch(_){}
         // Cachear la clave admin global en sessionStorage (solo master/admin)
         _segCachearGlobalEnLogin(res.rol, pin);
+        _conteosConPin(userId, pin, res.rol);
         // Mostrar welcome screen + iniciar carga en background
         _showWelcome(res.nombre, res.rol);
         $('loginOverlay')?.classList.add('hidden');
@@ -1145,6 +1147,32 @@ const MOS = (() => {
     });
     const btnAvCfg = document.getElementById('btnAvatarConfig');
     if (btnAvCfg) btnAvCfg.classList.toggle('hidden', !esMaster);
+    document.querySelectorAll('[data-conteos]').forEach(b => { b.style.display = esMaster ? '' : 'none'; });
+  }
+
+  // ── CONTEOS (vista del jefe) — el botón se ve solo con rol master, pero quien decide es la base:
+  //    mos.z2_conteo_jefe_* revisa el rol real y pide el PIN cada 12 h. js/conteos.js se baja al abrirla.
+  let _conteosJs = null;
+  function _conteosCargar() {
+    if (!_conteosJs) {
+      _conteosJs = new Promise((ok, mal) => {
+        const s = document.createElement('script');
+        s.src = 'js/conteos.js?v=' + (document.querySelector('script[src*="js/app.js?v="]')?.src.split('?v=')[1] || '');
+        s.onload = () => ok(window.Conteos);
+        s.onerror = () => { _conteosJs = null; s.remove(); mal(new Error('sin conexión')); };
+        document.head.appendChild(s);
+      });
+    }
+    return _conteosJs;
+  }
+  async function abrirConteos() {
+    try { (await _conteosCargar()).abrir({ rpc: API.rpcMos, sesion: S.session }); }
+    catch (e) { toast('No se pudo abrir Conteos: ' + e.message, 'error'); }
+  }
+  // Quien acaba de escribir su PIN no lo escribe otra vez en Conteos. El PIN no se guarda: queda un permiso de 12 h.
+  function _conteosConPin(idPersonal, pin, rol) {
+    if (String(rol || '').trim().toLowerCase() !== 'master') return;
+    _conteosCargar().then(c => c.permiso(API.rpcMos, idPersonal, pin)).catch(() => {});
   }
 
   function _applySession() {
@@ -1230,6 +1258,7 @@ const MOS = (() => {
     _stopFinanzasRefresh();
     _finPL = null;
     _clearSession();
+    try { localStorage.removeItem('mos_conteos_llave'); window.Conteos?.cerrar(); } catch (_) {}
     if (typeof _segLimpiarCacheLocal === 'function') _segLimpiarCacheLocal();
     // [v2.43.133 FIX] Ocultar botones admin del sistema seguridad al cerrar sesión
     try {
@@ -61947,7 +61976,7 @@ var _pPickState = { filtroZona: null, filtroTipo: null, mostrarTodas: false };
     // F4 — Historiales adicionales (cliente / extra / personal)
     cjHistorialExtra, cfgHistorialPersonal,
     // Login / sesión
-    seleccionarUsuario, loginVolver, confirmarPin, logout, lockScreen, _np, _dismissWelcome,
+    seleccionarUsuario, loginVolver, confirmarPin, logout, abrirConteos, lockScreen, _np, _dismissWelcome,
     syncApp, applyPendingUpdate,
     // Finanzas
     finCargar, finDia, finIrHoy, finAbrirModalGasto, finGuardarGasto,

@@ -1,0 +1,317 @@
+// Conteos: la vista del jefe. Se carga solo al abrirla (MOS.abrirConteos). No tiene productos, enlaces ni nombres: todo llega de la base.
+// Archivo armado por un programa: no se edita a mano.
+window.Conteos = (() => {
+'use strict';
+const C = (() => {
+// EL CÁLCULO. No sabe de pantallas, de celulares ni de MOS: recibe tickets, envíos y conteos, y devuelve cuánto queda.
+// Todas las horas son milisegundos (Date.now()). Lo anotado nunca se borra: se agrega.
+//
+// UNA SOLA CUENTA (2o):  quedan = último conteo + envíos del almacén posteriores − ventas con ticket posteriores.
+// No pregunta nada. Lo dudoso se resuelve con la hora, y el próximo conteo lo corrige:
+//   · La hora del conteo es la de «Guardar conteo». Con varios lugares, la del primero.
+//   · Envío: vale la hora de la guía. Después del conteo suma, aunque todavía esté en camino. Antes, o a la misma hora, no suma: se toma como ya contado.
+//   · Venta: vale la hora del ticket, también si subió tarde o si su hora no es exacta. Después del conteo resta. Antes, o a la misma hora, no resta.
+//   · Venta anulada: no resta, sin importar cuándo ni por qué se anuló. Si la venta es anterior al conteo, anularla no suma.
+//   · Kilos o sacos: vale el número como lo anotó el almacén, en kilos.
+//   · Dos conteos: vale el último que se guardó, sea de quien sea. Si se borra, vuelve a valer el anterior.
+// Lo que se anotó con las versiones de antes (respuestas, llegadas, salidas, mercadería a mano y notas) sigue guardado y no entra en la cuenta.
+//
+// Ticket (lo da la fuente):  { id, k, cant, hora, llego, anulado: ms|null }
+// Envío:                     { id: 'g-…', tipo: 'envio', k, cant, hora }      cant = kilos o unidades
+// Eventos que se usan:
+//    conteo { id, tipo, k, quien, hora, partes: [{ lugar: 'tienda'|'otro', cant, ini, hora }], de?, debia? }   de = el conteo que completa, por contar en otro lugar · debia = lo que debía haber al guardar
+//    borra  { id, tipo, k, ref, quien, hora }                                                                    ref = id del conteo equivocado
+
+const red = (x) => +x.toFixed(3);
+const sum = (xs) => red(xs.reduce((a, b) => a + b, 0));
+/** Un conteo vale 8 días: la base manda las ventas de los últimos 9. */
+const VENCE = 8 * 864e5;
+
+/** Pasa las líneas de venta al producto que se cuenta. codigos: Map(código vendido -> [clave, factor]).
+ *  Un pack de 6 baja 6. Lo que no está en la lista se ignora. Un ticket con dos líneas del mismo producto es una venta. */
+function normaliza(lineas, codigos) {
+  const m = new Map();
+  for (const l of lineas) {
+    const c = codigos.get(String(l.cod)); if (!c || !(l.cant > 0)) continue;
+    const id = l.id + '|' + c[0], cant = red(l.cant * (l.peso ? 1 : c[1])), a = m.get(id);
+    if (a) a.cant = red(a.cant + cant);
+    else m.set(id, { id, k: c[0], cant, hora: l.hora, llego: l.llego ?? l.hora, anulado: l.anulado ?? null, horaSegura: l.horaSegura !== false });
+  }
+  return [...m.values()];
+}
+
+/** Junta lo guardado en dos celulares sin repetir ni perder nada. */
+function une(...listas) {
+  const m = new Map(); for (const e of listas.flat()) if (!m.has(e.id)) m.set(e.id, e);
+  return [...m.values()];
+}
+
+/** Separa por producto una sola vez, para no recorrer todo en cada tarjeta. */
+function porProducto(tickets, envios, eventos) {
+  const t = new Map(), g = new Map(), c = new Map(), pon = (m, x) => { if (!m.has(x.k)) m.set(x.k, []); m.get(x.k).push(x); };
+  const fuera = new Set(eventos.filter((x) => x.tipo === 'borra').map((x) => x.ref));
+  for (const x of tickets) pon(t, x);
+  for (const x of envios) if (x.id.startsWith('g-')) pon(g, x);
+  for (const x of eventos) if (x.tipo === 'conteo' && !fuera.has(x.id)) pon(c, x);
+  return (k) => ({ tickets: t.get(k) ?? [], envios: g.get(k) ?? [], conteos: c.get(k) ?? [] });
+}
+
+const conteo = (c) => { const p = c.partes.find((x) => x.lugar === 'tienda') ?? c.partes[0]; return { ...c, cant: sum(c.partes.map((x) => x.cant)), T: p.hora }; };
+/** Lo que entró y salió después de una hora, en orden. */
+function movimientos({ tickets, envios }, desde, hasta = Infinity) {
+  const en = (x) => x.hora > desde && x.hora <= hasta;
+  return [...envios.filter(en).map((x) => ({ tipo: 'envio', ref: x.id, cant: x.cant, cambio: x.cant, hora: x.hora })),
+    ...tickets.filter((x) => en(x) && x.anulado == null).map((x) => ({ tipo: 'venta', ref: x.id, cant: x.cant, cambio: -x.cant, hora: x.hora }))]
+    .sort((a, b) => a.hora - b.hora || (a.ref < b.ref ? -1 : 1));
+}
+
+/** Estado de un producto. d = porProducto(...)(clave) · ahora: para saber si el conteo ya venció · desde = la fuente trae todos los tickets a partir de esta hora.
+ *  Devuelve { quedan, contado, vendido, llego, conteo, movs, conteos: [{ c, parte?, primero?, debia?, dif? }], vencido? }. quedan = null: sin contar. Puede salir menor que cero si se vendió más de lo contado. */
+function estado(d, ahora = 0, desde = -Infinity) {
+  const cs = d.conteos.map(conteo).sort((a, b) => a.hora - b.hora || (a.id < b.id ? -1 : 1)), v = cs.at(-1), por = new Map(cs.map((c) => [c.id, c])), siguen = new Set(cs.map((c) => c.de).filter(Boolean));
+  // «hay más en otro lugar» completa el mismo conteo: se compara con el que había antes de los dos
+  const conteos = cs.map((c, i) => {
+    const suyos = new Set(); for (let x = c; x && !suyos.has(x.id); x = por.get(x.de)) suyos.add(x.id); const b = cs.slice(0, i).findLast((x) => !suyos.has(x.id)), parte = siguen.has(c.id) ? { parte: true } : {};
+    if (!b) return { c, ...parte, primero: true };
+    const debia = b.T >= desde && c.T - b.T <= VENCE ? red(b.cant + sum(movimientos(d, b.T, c.T).map((m) => m.cambio))) : c.debia;   // con las ventas a la vista se calcula; si ya no se leen, queda lo que se anotó al guardar
+    return { c, ...parte, ...(debia === undefined ? {} : { debia, dif: red(c.cant - debia) || 0 }) };
+  });
+  const base = { quedan: null, contado: v?.cant ?? null, vendido: 0, llego: 0, conteo: v ?? null, movs: [], conteos };
+  if (!v) return base; if (ahora - v.T > VENCE || v.T < desde) return { ...base, vencido: true };
+  const movs = movimientos(d, v.T), total = (tipo) => sum(movs.filter((m) => m.tipo === tipo).map((m) => m.cant));
+  return { ...base, movs, vendido: total('venta'), llego: total('envio'), quedan: red(v.cant + sum(movs.map((m) => m.cambio))) };
+}
+
+/** Cuánto debía haber en un conteo que todavía no se guarda. Vacío si no hay con qué comparar. */
+const alGuardar = (d, ev, desde) => estado({ ...d, conteos: [...d.conteos, ev] }, ev.hora, desde).conteos.find((x) => x.c.id === ev.id).debia;
+
+/** Las diferencias de un producto: cuántas veces faltó y cuánto suma; lo mismo con lo que sobró. */
+function diferencias(e) {
+  const xs = e.conteos.filter((x) => x.dif !== undefined && !x.parte), f = xs.filter((x) => x.dif < 0), s = xs.filter((x) => x.dif > 0);
+  return { falto: f.length, faltaron: sum(f.map((x) => -x.dif)), sobro: s.length, sobraron: sum(s.map((x) => x.dif)) };
+}
+
+/** Lo que falta pedir. null = no se contó, no se sabe. */
+function faltaPedir(p, e) {
+  if (e.quedan === null) return null;
+  const x = p.meta - Math.max(0, e.quedan);
+  return x <= 0 ? 0 : red(Math.ceil(x / p.paso - 1e-9) * p.paso);
+}
+/** El nombre escrito siempre igual: sin tildes, en minúsculas y con guiones. */
+const corto = (n) => String(n ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-/, '').slice(0, 20).replace(/-$/, '');
+
+return { red, VENCE, normaliza, une, porProducto, estado, alGuardar, diferencias, faltaPedir, corto };
+})();
+const J = (() => {
+// LO QUE VE EL JEFE. Recibe lo que entrega la base y separa: no cuadra, cuadra, primer conteo y sin contar. No sabe de pantallas ni de zonas.
+// La cuenta es la misma de quien cuenta (calculo.mjs): lo que había en el conteo anterior + envíos − ventas = lo que debía haber.
+function resumen(D, C) {
+  const de = C.porProducto(D.tickets, D.envios, D.eventos), dobles = guiasDobles(D.envios), g = { no: [], cuadra: [], primero: [], sin: [] }; let ultimo = null;
+  for (const p of D.lista) {
+    const d = de(p.k), e = C.estado(d, D.ahora, D.desde), x = e.conteos.at(-1), c = x?.c ?? null, r = { p, quedan: e.quedan, c, vencido: !!e.vencido };
+    if (c && (!ultimo || c.hora > ultimo.hora)) ultimo = { quien: c.quien, hora: c.hora, producto: p.n };
+    if (!c || e.vencido) { g.sin.push(r); continue; }
+    if (x.dif === undefined) { g.primero.push(r); continue; }
+    // de dónde sale lo que debía haber: el conteo anterior que no es parte de este mismo, y lo que se movió entre los dos
+    const suyos = new Set(), por = new Map(e.conteos.map((y) => [y.c.id, y.c])); for (let y = c; y && !suyos.has(y.id); y = por.get(y.de)) suyos.add(y.id);
+    const antes = e.conteos.slice(0, -1).findLast((y) => !suyos.has(y.c.id))?.c ?? null, entre = (y) => antes && y.hora > antes.T && y.hora <= c.T;
+    const visto = !!antes && antes.T >= D.desde && c.T - antes.T <= C.VENCE, envios = visto ? d.envios.filter(entre) : [], ventas = visto ? d.tickets.filter((t) => entre(t) && t.anulado == null) : [];
+    Object.assign(r, { debia: x.debia, dif: x.dif, antes, visto, envios, ventas: C.red(ventas.reduce((a, t) => a + t.cant, 0)), notas: [] });
+    if (x.dif) {
+      const n = new Set(), abiertas = (T) => d.envios.filter((y) => y.abrio < T && y.hora > T);
+      if (abiertas(c.T).length || (antes && abiertas(antes.T).length)) n.add('Una guía estaba abierta mientras contaban. Puede explicar parte de la diferencia.');
+      if (envios.some((y) => y.reabierta)) n.add('Hay una guía reabierta y sin cerrar.');
+      if (envios.some((y) => y.sinMov)) n.add('Un envío no tiene la hora en que salió del almacén. Se usó la hora de la guía.');
+      if (envios.some((y) => dobles.has(y.guia))) n.add('Hay dos guías iguales del almacén con menos de 2 horas entre ellas. Revise si es la misma entrega.');
+      r.notas = [...n]; g.no.push(r);
+    } else g.cuadra.push(r);
+  }
+  g.no.sort((a, b) => Math.abs(b.dif) - Math.abs(a.dif) || (a.p.n < b.p.n ? -1 : 1));
+  return { ...g, total: D.lista.length, contados: D.lista.length - g.sin.length, ultimo };
+}
+/** Guías con los mismos productos y las mismas cantidades, a menos de 2 horas una de otra. No prueba nada: solo se marca. */
+function guiasDobles(envios) {
+  const g = new Map(); for (const e of envios) { const x = g.get(e.guia) ?? { hora: Infinity, l: new Map() }; x.hora = Math.min(x.hora, e.hora); x.l.set(e.k, +((x.l.get(e.k) ?? 0) + e.cant).toFixed(3)); g.set(e.guia, x); }
+  const iguales = new Map(), r = new Set();
+  for (const [id, x] of g) { const f = [...x.l].map(([k, c]) => k + '=' + c).sort().join('|'); if (!iguales.has(f)) iguales.set(f, []); iguales.get(f).push([x.hora, id]); }
+  for (const xs of iguales.values()) { xs.sort((a, b) => a[0] - b[0]); for (let i = 1; i < xs.length; i++) if (xs[i][0] - xs[i - 1][0] < 72e5) { r.add(xs[i][1]); r.add(xs[i - 1][1]); } }
+  return r;
+}
+
+return { resumen, guiasDobles };
+})();
+const Z = (() => {
+// ZONA 1 Y ALMACÉN, para la pantalla del jefe. Solo ordena lo que entrega la base; no sabe de pantallas.
+const MARCAS = { dudosa: 'El celular tenía mal la hora. Se usó la de cuando llegó.' };
+/** Zona 2: marca lo que está en una guía sin cerrar que no se sabe si ya salió. También en lo que cuadra: si salió, falta. No cambia ninguna cuenta. */
+function marcaGuias(R, guias) {
+  for (const r of [...R.no, ...R.cuadra]) if (guias.some(([k, , , abrio]) => k === r.p.k && abrio < r.c.T)) r.notas = [...(r.notas ?? []), 'Está en una guía del almacén sin cerrar. No se sabe si ya salió y no se sumó.'];
+  return R;
+}
+/** Lo contado, lo que falta y lo que no está en el catálogo. */
+function resumenHoja(D, cat) {
+  const p = new Map(cat.productos.map(([k, n, u, f]) => [k, { k, n, u, f }])), m = new Map(), viejo = new Map((D.tarde ?? []).filter((x) => x[2]).map((x) => [x[1], x[2]]));
+  for (const [k, c, n, quien, cant, veces, desde, hasta, dudosa, equipo, ultima] of D.partes) { const id = k !== null ? 'k|' + k : 'c|' + c, x = m.get(id) ?? { id, p: p.get(k) ?? { k, c, n: n ?? k, u: 'und', f: 1 }, sinRegistrar: k === null, total: 0, partes: [], hasta: 0 }; x.total = +(x.total + +cant).toFixed(3); x.partes.push({ quien, cant: +cant, veces, desde, hasta, equipo, ultima }); x.hasta = Math.max(x.hasta, hasta); x.dudosa ||= dudosa; m.set(id, x); }
+  const xs = [...m.values()].sort((a, b) => b.hasta - a.hasta), contados = xs.filter((x) => !x.sinRegistrar), ya = new Set(contados.map((x) => x.p.k));
+  return { contados, sin: [...p.values()].filter((x) => !ya.has(x.k)).map((x) => ({ p: x })), registrar: xs.filter((x) => x.sinRegistrar), tarde: (D.tarde ?? []).map(([k, c, n, quien, tipo, cant, hora, recibida]) => ({ p: p.get(k) ?? { k, c, n: n ?? viejo.get(c) ?? k ?? c, u: 'und' }, quien, tipo, cant: +cant, hora, recibida })), total: p.size, ultimo: xs[0] ? { quien: xs[0].partes.reduce((a, b) => (b.hasta > a.hasta ? b : a)).quien, hora: xs[0].hasta } : null };
+}
+
+
+return { MARCAS, marcaGuias, resumenHoja };
+})();
+const V = (() => {
+// LA PANTALLA DEL JEFE, dentro de MOS. Se carga solo al abrirla. Todo lo que muestra viene de la base; aquí no hay productos, enlaces ni nombres.
+// Con Zona 1 y Almacén. Las partes marcadas son del corte: mos-b33/hacer.mjs las quita y mos-c33/hacer.mjs las deja.
+//   Conteos.abrir({ rpc, sesion, zona })      rpc(funcion, datos) -> respuesta o null si no hay conexión
+const LLAVE = 'mos_conteos_llave';
+const ESTILO = `#cnt{position:fixed;inset:0;z-index:45;background:#0b1220;color:#e2e8f0;overflow-y:auto;overscroll-behavior:contain;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}#cnt *{box-sizing:border-box}#cnt button,#cnt input,#cnt select{font-family:inherit}#cnt p{margin:0}
+#cnt .in{max-width:720px;margin:0 auto;padding:calc(12px + env(safe-area-inset-top)) 14px 90px}#cnt h1{font-size:20px;font-weight:700;color:#fff;margin:0}#cnt h2{font-size:15px;font-weight:700;color:#ffd700;margin:22px 0 8px}
+#cnt header{display:flex;align-items:center;gap:10px}#cnt header h1{flex:1;min-width:0}#cnt .sub{color:#94a3b8;margin:6px 0;font-size:15px}
+#cnt button,#cnt a.b{min-height:46px;padding:8px 14px;border-radius:12px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:16px;text-align:center;display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
+#cnt button.pri{background:#ffd700;border-color:#ffd700;color:#1a1400;font-weight:700}#cnt button:disabled{opacity:.5}#cnt button.an{width:100%;margin-top:10px}
+#cnt .f{display:block;width:100%;text-align:left;margin:0 0 8px;padding:12px;background:#131c2e;border-radius:12px;border:1px solid #243049}#cnt .f b{color:#fff;overflow-wrap:anywhere}#cnt .f .l{display:flex;gap:12px;justify-content:space-between;align-items:flex-start}
+#cnt .d{white-space:nowrap;font-weight:700;font-size:17px}#cnt .fa{color:#fca5a5}#cnt .so{color:#fcd34d}#cnt .ok{color:#86efac}#cnt .nota{color:#fcd34d;font-size:14px;margin:6px 0 0}
+#cnt ul{list-style:none;margin:0;padding:0}#cnt li.m{display:flex;gap:10px;padding:8px 0;border-top:1px solid #243049}#cnt li.m span{flex:1;min-width:0}#cnt .tabs{display:flex;gap:8px;overflow-x:auto;margin:14px 0;scrollbar-width:none}#cnt .tabs button{white-space:nowrap}#cnt .tabs [aria-pressed=true]{background:#ffd700;color:#1a1400;border-color:#ffd700;font-weight:700}
+#cnt input,#cnt select{width:100%;min-height:50px;border-radius:12px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:18px;padding:8px 12px;margin-top:6px}#cnt label{display:block;margin-top:14px}#cnt .err{color:#fca5a5;min-height:22px;margin:8px 0}#cnt .av{background:#3b2a0a;border:1px solid #a16207;border-radius:12px;padding:10px 12px;margin:10px 0}
+#cnt .op{display:flex;gap:10px;align-items:center;padding:10px 0}#cnt .op input{width:22px;min-height:22px;margin:0;flex:none}#cnt .en{user-select:all;overflow-wrap:anywhere;background:#0f172a;border:1px dashed #475569;border-radius:12px;padding:12px}
+#cnt .z{width:100%;min-height:78px;margin-top:12px;font-size:20px;font-weight:700;flex-direction:column}#cnt .z small{font-weight:400;font-size:15px;color:#94a3b8}#cnt .dos{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}#cnt .lk{background:none;border:0;color:#94a3b8;text-decoration:underline;width:100%;margin-top:14px}
+${''}`;
+const h = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';'), LIMA = { timeZone: 'America/Lima' };
+const FH = new Intl.DateTimeFormat('es-PE', { ...LIMA, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }), FD = new Intl.DateTimeFormat('en-CA', LIMA), FC = new Intl.DateTimeFormat('es-PE', { ...LIMA, day: '2-digit', month: '2-digit' });
+const cuando = (t, ahora) => (FD.format(t) === FD.format(ahora) ? 'hoy' : FD.format(t) === FD.format(ahora - 864e5) ? 'ayer' : 'el ' + FC.format(t)) + ' a las ' + FH.format(t);
+const cant = (n, p) => (Math.round(n * 1000) / 1000).toLocaleString('en-US', { maximumFractionDigits: 3 }) + (p.u === 'und' ? '' : ' ' + h(p.u));
+const al = () => [...crypto.getRandomValues(new Uint8Array(32))].map((x) => x.toString(16).padStart(2, '0')).join('');
+/** Cambia un PIN recién escrito por un permiso de 12 horas en este celular. El PIN no se guarda. */
+async function permiso(rpc, idPersonal, pin, deposito = localStorage) {
+  const llave = al(), r = await rpc('z2_conteo_jefe_entrar', { idPersonal, pin, llave }); if (r?.ok) deposito.setItem(LLAVE, JSON.stringify({ llave, de: idPersonal, hasta: Date.now() + r.horas * 36e5 })); return r;
+}
+const DICE = { APP_NO_AUTORIZADA: 'MOS no reconoció este celular. Cierre MOS y vuelva a entrar.', SIN_PERMISO: 'Esta pantalla no está disponible para su usuario.', PIN_MALO: 'Ese PIN no es. Pruebe otra vez.', FALTA_PAGINA: 'Falta poner la dirección de la página de conteo.', TRES: 'Ya hay 3 enlaces que sirven. Corte uno primero.', DATOS: 'Revise los datos.', YA_ABIERTO: 'Ese conteo ya estaba abierto.', YA_CERRADO: 'Ese conteo ya se cerró.', YA_NO: 'Eso ya no estaba. La lista se actualizó.', CONTO_OTRA_VEZ: 'Esa persona ya volvió a contar este producto. No se devolvió.', RED: 'No hay conexión. Pruebe otra vez.' };
+const dice = (r) => (r?.error === 'ESPERE' ? 'Demasiados intentos. Espere ' + r.minutos + (r.minutos === 1 ? ' minuto.' : ' minutos.') : DICE[r?.error] ?? 'No se pudo. Pruebe otra vez.');
+const PEST = [['no', 'No cuadra'], ['cuadra', 'Cuadra'], ['primero', 'Primer conteo'], ['sin', 'Sin contar']], NOMBRES = { 'ZONA-02': 'Zona 2', 'ZONA-01': 'Zona 1', ALMACEN: 'Almacén' }, PESTH = [['contados', 'Contados'], ['sin', 'Sin contar'], ['registrar', 'Sin registrar'], ['tarde', 'Llegaron después']];
+
+function crear({ C, J, Z, doc = document, deposito = localStorage, ventana = window }) {
+  let raiz = null, op = null, D = null, R = null, guias = [], pest = 'no', sel = null, reloj = 0, vez = 0, en = '', aviso = '', nuevo = null, sacado = null, foco = null, donde = 0, cat = null, pesth = 'contados', busca = '', E = null, deshace = null, armado = null;
+  const $ = (s) => raiz.querySelector(s), guardada = () => { try { const x = JSON.parse(deposito.getItem(LLAVE)); return x && x.de === op.sesion?.idPersonal && x.hasta > Date.now() ? x.llave : null; } catch { return null; } };
+  const pide = async (fn, d) => { try { return (await op.rpc(fn, { llave: guardada(), zona: op.zona, ...d })) ?? { ok: false, error: 'RED' }; } catch { return { ok: false, error: 'RED' }; } };
+  const pinta = (t) => { raiz.innerHTML = '<div class="in">' + t + '</div>'; }, cab = (t, b = '') => `<header><button data-a="atras" aria-label="Volver">←</button><h1>${h(t)}</h1>${b}</header>`;
+  function pin(msg = '') {
+    parar(); en = 'pin'; D = null; pinta(cab('Conteos') + `<p class="sub">Escriba su PIN de MOS. En este celular no se lo pide otra vez por 12 horas.</p><form><label>PIN<input id="cpin" type="password" inputmode="numeric" autocomplete="off" maxlength="20"></label><p class="err" role="alert">${h(msg)}</p><button class="pri an">Entrar</button></form>`); $('#cpin').focus();
+  }
+  async function entra() { const i = $('#cpin'), b = $('form button'), p = i.value; if (!p || b.disabled) return; b.disabled = true; let r; try { r = await permiso(op.rpc, op.sesion?.idPersonal, p, deposito); } catch { r = null; } if (en !== 'pin') return; i.value = ''; if (r?.ok) return lee(); pin(dice(r ?? { error: 'RED' })); }
+  function parar() { ventana.clearTimeout(reloj); reloj = 0; }
+  /** Se vuelve a leer cada minuto mientras está abierta y a la vista. Las ventas viajan solo si cambiaron. */
+  async function lee() {
+    parar(); if (!guardada()) return pin(); if (!op.zona) return inicio(); if (op.zona !== 'ZONA-02') return leeHoja(); const yo = ++vez; if (!D) { en = 'cargando'; pinta(cab('Conteos') + '<p class="sub">Leyendo…</p>'); }
+    const [r, g] = await Promise.all([pide('z2_conteo_jefe_leer', { mt: D?.mt }), pide('z2_conteo_jefe_hoja', { que: 'guias' })]); if (yo !== vez || !raiz) return; if (g.ok) guias = g.guias;
+    if (r.ok) { D = { ...r, tickets: r.tickets ?? D.tickets }; R = Z.marcaGuias(J.resumen(D, C), guias); aviso = ''; if (en === 'cargando' || en === 'pin') en = 'lista'; if (en === 'lista' || en === 'producto') muestra(); }
+    else if (r.error === 'PIN') { deposito.removeItem(LLAVE); return pin(); } else if (r.error !== 'RED') { D = null; en = 'no'; return pinta(cab('Conteos') + `<p class="av">${h(dice(r))}</p>`); }
+    else if (!D) { en = 'no'; pinta(cab('Conteos') + `<p class="av">${h(DICE.RED)}</p><button class="pri an" data-a="leer">Probar otra vez</button>`); } else { aviso = 'Sin conexión. Datos ' + cuando(D.ahora, Date.now()) + '.'; if (en === 'lista') muestra(); }
+    programa();
+  }
+  const programa = () => { parar(); reloj = ventana.setTimeout(() => (doc.visibilityState === 'hidden' ? programa() : lee()), 60000); };
+  const difer = (r) => (r.dif === undefined ? '' : r.dif === 0 ? '<span class="d ok">Cuadra</span>' : r.dif < 0 ? `<span class="d fa">Faltan ${cant(-r.dif, r.p)}</span>` : `<span class="d so">Sobran ${cant(r.dif, r.p)}</span>`), quien = (c) => h(c.quien || 'Sin nombre') + ', ' + cuando(c.T ?? c.hora, D.ahora);
+  function fila(r) {
+    const t = !r.c ? '' : r.vencido ? `<p class="sub">Último conteo: ${cant(r.c.cant, r.p)}. ${quien(r.c)}. Ya pasó más de una semana.</p>` : `<p class="sub">${r.dif ? 'Debía haber ' + cant(r.debia, r.p) + '. ' : ''}Contó ${cant(r.c.cant, r.p)}. ${quien(r.c)}</p>`;
+    return `<button class="f" data-k="${h(r.p.k)}"><span class="l"><b>${h(r.p.n)}</b>${difer(r)}</span>${t}${(r.notas ?? []).map((n) => `<p class="nota">${h(n)}</p>`).join('')}</button>`;
+  }
+  function muestra() {
+    const y = raiz.scrollTop; if (op.zona !== 'ZONA-02') return pintaHoja(); if (en === 'producto') { const r = PEST.flatMap(([k]) => R[k]).find((x) => x.p.k === sel); if (r) { producto(r); raiz.scrollTop = y; return; } en = 'lista'; }
+    const u = R.ultimo, n = R[pest];
+    pinta(cab('Conteo ' + (NOMBRES[D.zona] ?? D.zona), '<button class="pri" data-a="enlaces">Enviar enlace</button>') + `<p class="sub">${R.contados} de ${R.total} contados${u ? '. Último: ' + h(u.quien || 'sin nombre') + ', ' + cuando(u.hora, D.ahora) : ''}</p>` + (aviso ? `<p class="av" role="status">${h(aviso)}</p>` : '') + (D.activo ? '' : '<p class="av">El conteo está apagado: por ahora nadie puede contar.</p>')
+       + `<div class="tabs">${PEST.map(([k, t]) => `<button data-p="${k}" aria-pressed="${k === pest}">${t} (${R[k].length})</button>`).join('')}</div>` + (pest === 'primero' && n.length ? '<p class="sub">Todavía no hay un conteo anterior para comparar.</p>' : '') + (n.length ? n.map(fila).join('') : `<p class="sub">${pest === 'no' ? 'Todo lo contado cuadra.' : 'No hay productos aquí.'}</p>`)); centra(); raiz.scrollTop = y;
+  }
+  /** La pestaña elegida queda a la vista moviendo solo la fila de pestañas. Con scrollIntoView se movía también la lista. */
+  const centra = () => { const b = $('.tabs [aria-pressed=true]'), c = b?.parentElement; if (c) c.scrollLeft = b.offsetLeft - c.offsetLeft - (c.clientWidth - b.offsetWidth) / 2; };
+  const quita = (r) => `<button class="an" data-quitar="${h(r.c.id)}">Quitar lo que contó ${h(r.c.quien || 'Sin nombre')}</button>`;
+  /** Lo que se acaba de quitar, con «Deshacer» por 10 segundos. */
+  const barra = () => { const d = deshace; if (aviso && (en === 'producto' || en === 'linea')) return `<p class="av" role="status">${h(aviso)}</p>`; if (!d || d.zona !== op.zona || d.sel !== sel || Date.now() > d.fin) return ''; return `<div class="av" role="status"><p>Se quitó lo de <b>${h(d.n)}</b>: ${d.cant}. No se borró: queda anotado.</p><button class="an" data-a="devolver">Deshacer</button></div>`; };
+  const vuelveAPintar = () => { if (raiz && en === 'producto' && R) muestra(); else if (raiz && en === 'linea' && R) pintaLinea(); };
+  /** Un toque quita. Lo quitado queda anulado en la base, con quién y cuándo. */
+  async function quitar(que, d, b) {
+    if (b.disabled) return; b.disabled = true; const zona = op.zona, s = sel, dato = que === 'devolver' ? deshace.d : d.d; if (que === 'devolver') deshace = null; const pon = (r) => { if (r.ok && que === 'quitar') { deshace = { ...d, zona, sel: s, fin: Date.now() + 1e4 }; ventana.setTimeout(vuelveAPintar, 10100); } };
+    if (zona !== 'ZONA-02') return leeHoja(que, dato, pon);
+    const r = await pide('z2_conteo_jefe_hoja', { que, ...dato }); if (!raiz || op.zona !== zona) return; if (r.error === 'PIN') { deposito.removeItem(LLAVE); return pin(); } pon(r); await lee(); if (!r.ok) { aviso = dice(r); vuelveAPintar(); aviso = ''; }
+  }
+  function producto(r) {
+    const p = r.p, m = (t, x, v) => `<li class="m"><span>${x}${t ? `<br><small class="sub">${t}</small>` : ''}</span><b>${v}</b></li>`; let t = '';
+    if (r.dif !== undefined) t = (r.visto ? '<h2>De dónde sale</h2><ul>' + m(quien(r.antes), 'Conteo anterior', cant(r.antes.partes.reduce((a, x) => a + x.cant, 0), p)) + r.envios.map((e) => m(cuando(e.hora, D.ahora), 'Envío del almacén', '+ ' + cant(e.cant, p))).join('') + (r.ventas ? m('', 'Ventas con ticket', '− ' + cant(r.ventas, p)) : '') : '<h2>De dónde sale</h2><p class="sub">El conteo anterior es de hace más de una semana. Se usa lo que el celular calculó al guardar.</p><ul>') + m('', 'Debía haber', cant(r.debia, p)) + m(quien(r.c), 'Contó', cant(r.c.cant, p)) + '</ul>' + quita(r);
+    else t = r.c ? '<ul>' + m(quien(r.c), 'Contó', cant(r.c.cant, p)) + '</ul>' + quita(r) : '<p class="sub">Todavía nadie lo contó.</p>';
+    pinta(cab(p.n) + barra() + `<p style="margin:14px 0 0">${difer(r)}</p>` + (r.notas ?? []).map((n) => `<p class="av">${h(n)}</p>`).join('') + t + (r.quedan === null ? '' : `<h2>Ahora</h2><p>Quedan <b>${cant(r.quedan, p)}</b>, según el último conteo, los envíos y las ventas.</p>`));
+  }
+  // ---- Las tres zonas
+  function inicio() { op.zona = null; D = R = null; en = 'inicio'; pinta(cab('Conteos') + Object.entries(NOMBRES).map(([k, n]) => `<button class="z" data-z="${k}">${n}<small>${k === 'ZONA-02' ? 'Su lista de siempre' : 'Todo el catálogo'}</small></button>`).join('')); }
+  async function leeHoja(que, d = {}, hecho = null) {
+    parar(); const yo = ++vez; if (!D) { en = 'cargando'; pinta(cab('Conteo ' + NOMBRES[op.zona]) + '<p class="sub">Leyendo…</p>'); }
+    const r = await pide('z2_conteo_jefe_hoja', { que, ...d, marca: cat?.marca }); if (!raiz) return; hecho?.(r); if (yo !== vez) return;
+    if (r.ok) { if (r.catalogo.productos) cat = r.catalogo; D = r; R = Z.resumenHoja(D, cat); aviso = ''; if (en === 'cargando' || en === 'pin') en = 'lista'; if (en === 'lista') pintaHoja(); else if (en === 'linea') pintaLinea(); }
+    else if (r.error === 'PIN') { deposito.removeItem(LLAVE); return pin(); } else if (r.error === 'APP_NO_AUTORIZADA' || r.error === 'SIN_PERMISO') { D = null; en = 'no'; return pinta(cab('Conteos') + `<p class="av">${h(dice(r))}</p>`); }
+    else if (!D) { en = 'no'; pinta(cab('Conteos') + `<p class="av">${h(dice(r))}</p><button class="pri an" data-a="leer">Probar otra vez</button>`); } else { aviso = r.error === 'RED' ? 'Sin conexión. Datos ' + cuando(D.ahora, Date.now()) + '.' : dice(r); if (en === 'lista') pintaHoja(); else if (en === 'linea') { if (r.error === 'RED') pintaLinea(); else { const a = aviso; await leeHoja(); if (raiz && en === 'linea' && !aviso) { aviso = a; pintaLinea(); aviso = ''; } return; } } }
+    programa();
+  }
+  function filaHoja(x) {
+    if (pesth === 'sin') return `<div class="f"><b>${h(x.p.n)}</b></div>`; if (pesth === 'tarde') return `<div class="f"><span class="l"><b>${h(x.p.n)}</b><span class="d">${x.tipo === 'borra' ? 'Borró' : cant(x.cant, x.p)}</span></span><p class="sub">${h(x.quien)}, contó ${cuando(x.hora, D.ahora)}. Llegó ${cuando(x.recibida, D.ahora)}.</p></div>`;
+    return `<button class="f" data-l="${h(x.id)}"><span class="l"><b>${h(x.p.n)}</b><span class="d">${cant(x.total, x.p)}</span></span><p class="sub">${x.partes.map((y) => h(y.quien) + (x.partes.length > 1 ? ' ' + cant(y.cant, x.p) : '') + ', ' + cuando(y.hasta, D.ahora)).join('. ')}${x.sinRegistrar ? '. Código ' + h(x.p.c) : ''}${x.p.f !== 1 ? '. Cada uno trae ' + x.p.f : ''}</p>${x.dudosa ? `<p class="nota">${Z.MARCAS.dudosa}</p>` : ''}</button>`;
+  }
+  /** Un producto de Zona 1 o Almacén: quién contó cuánto, y lo que se quitó. */
+  function pintaLinea() {
+    const y = raiz.scrollTop, x = [...R.contados, ...R.registrar].find((z) => z.id === sel), vivo = D.hoja && !D.hoja.cerrada, q = (D.quitadas ?? []).filter((z) => (z[0] !== null ? 'k|' + z[0] : 'c|' + z[1]) === sel), k = sel.slice(2), f = cat.productos.find((z) => z[0] === k), p = x?.p ?? (sel[0] === 'k' && f ? { k, n: f[1], u: f[2], f: f[3] } : { n: q[0]?.[2] ?? k, u: 'und', f: 1 });
+    pinta(cab(p.n) + barra() + `<p style="margin:14px 0 0">${x ? 'Contado: <b>' + cant(x.total, p) + '</b>' : '<b>Sin contar</b>'}</p>` + (p.f !== 1 ? `<p class="sub">Cada uno trae ${p.f}.</p>` : '') + (x ? '<h2>Quién contó</h2>' + x.partes.map((z) => `<div class="f l"><p><b>${h(z.quien)}</b>: ${cant(z.cant, p)}<br><span class="sub">${cuando(z.hasta, D.ahora)}</span></p>${vivo ? `<button data-quitar="${h(z.equipo)}" aria-label="Quitar lo que contó ${h(z.quien)}">Quitar</button>` : ''}</div>`).join('') : '')
+      + (q.length ? '<h2>Se quitó</h2>' + q.map((z) => `<div class="f"><p><b>${h(z[3])}</b>: ${z[4] === null ? 'nada' : cant(+z[4], p)}</p><p class="sub">Lo quitó ${h(z[6])} ${cuando(z[5], D.ahora)}. No suma.</p></div>`).join('') : '')); raiz.scrollTop = y;
+  }
+  const listaHoja = () => { const q = busca.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim(), xs = R[pesth].filter((x) => !q || x.p.n.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().includes(q)); return (xs.slice(0, 100).map(filaHoja).join('') || `<p class="sub">${q ? 'No hay productos con ese nombre.' : 'No hay productos aquí.'}</p>`) + (xs.length > 100 ? `<p class="sub">Se ven 100 de ${xs.length}. Escriba un nombre para buscar.</p>` : ''); };
+  function pintaHoja() {
+    const y = raiz.scrollTop, o = D.hoja, vivo = o && !o.cerrada, u = R.ultimo, foco2 = doc.activeElement?.id === 'cbu';
+    pinta(cab('Conteo ' + NOMBRES[op.zona], vivo ? '<button class="pri" data-a="enlaces">Enviar enlace</button>' : '') + (aviso ? `<p class="av" role="status">${h(aviso)}</p>` : '') + (D.activo ? '' : '<p class="av">El conteo está apagado: por ahora nadie puede contar.</p>')
+      + (vivo ? `<p class="sub">Abierto ${cuando(o.abierta, D.ahora)}. ${R.contados.length} de ${R.total} contados${u ? '. Último: ' + h(u.quien) + ', ' + cuando(u.hora, D.ahora) : ''}</p>${''}`
+        : `<p class="sub">${o ? 'El último conteo se cerró ' + cuando(o.cerrada, D.ahora) + '.' : 'Todavía no se ha contado aquí.'}</p><button class="pri an" data-a="abrir">Abrir conteo nuevo</button>${''}`)
+      + (o ? `<div class="tabs">${PESTH.filter(([k]) => k === 'contados' || k === 'sin' || R[k].length).map(([k, t]) => `<button data-h="${k}" aria-pressed="${k === pesth}">${t} (${R[k].length})</button>`).join('')}</div><input id="cbu" type="search" placeholder="Buscar por nombre" aria-label="Buscar" value="${h(busca)}"><div id="cli" style="margin-top:12px">${listaHoja()}</div>` : '') + (vivo ? `<button class="lk" data-a="cerrar">${'Cerrar conteo'}</button>` : ''));
+    rearma(); centra(); raiz.scrollTop = y; if (foco2) { const i = $('#cbu'); i.focus(); i.setSelectionRange(busca.length, busca.length); }
+  }
+  async function traeEnlaces() { const x = await pide('z2_conteo_jefe_hoja', { que: 'enlaces' }); if (!raiz || en !== 'enlaces') return false; if (x.ok) { E = x; return true; } if (x.error === 'PIN') { deposito.removeItem(LLAVE); pin(); } else if (!E) pinta(cab('Enviar enlace') + `<p class="av">${h(dice(x))}</p>`); return false; }
+  /** Los enlaces y los celulares son solo los de esta zona. */
+  async function enlacesDe() { en = 'enlaces'; E = null; pinta(cab('Enviar enlace') + '<p class="sub">Leyendo…</p>'); if (await traeEnlaces()) { enlaces(); raiz.scrollTop = 0; } }
+  /** Sacar vale para ese celular y ese nombre. Otro navegador con otro nombre podría entrar: se dice, y se ofrece cortar el enlace ahí mismo. */
+  const salio = () => { if (!sacado) return ''; const l = E.enlaces.some((x) => x.id === sacado.enlace); return `<div class="av" role="status"><p><b>${h(sacado.n)}</b> ya no puede entrar${l ? ' con este enlace. Con otro navegador y otro nombre, sí podría.' : '.'}</p>${l ? '<p>Si otra persona se llama igual, que escriba también su apellido.</p>' : ''}${l ? `<button class="an" data-cortar="${h(sacado.enlace)}" data-si-dice="Sí, cortar. Salen todos">Cortar el enlace</button>` : ''}</div>`; };
+  function enlaces(msg = '') {
+    en = 'enlaces'; const v = E.enlaces, q = E.equipos;
+    pinta(cab('Enviar enlace') + `<p class="sub">Este enlace es para <b>${NOMBRES[op.zona]}</b>.</p>` + salio() + (nuevo ? `<h2>Enlace listo</h2><p class="en">${h(nuevo)}</p><p class="sub">Se muestra solo esta vez. Quien lo abra escribe su nombre y empieza a contar.</p><a class="b" style="width:100%;margin-top:10px;background:#16a34a;border-color:#16a34a;color:#fff" target="_blank" rel="noopener noreferrer" href="https://wa.me/?text=${encodeURIComponent('Enlace para contar en ' + NOMBRES[op.zona] + ': ' + nuevo)}">Enviar por WhatsApp</a><button class="an" data-a="copiar">Copiar</button>`
+      : `<form><label>Cuántos días sirve<select id="cdi"><option>1</option><option>7</option><option selected>14</option><option>30</option></select></label><label>Cuántos celulares<select id="cma"><option>1</option><option>3</option><option selected>6</option><option>10</option><option>20</option></select></label>${v.length ? '<label class="op"><input type="checkbox" id="cco">Cortar los enlaces anteriores</label>' : ''}<p class="err" role="alert">${h(msg)}</p><button class="pri an">Crear enlace</button></form>`)
+      + `<h2>Enlaces que sirven (${v.length})</h2>` + (v.length ? v.map((x) => { const n = x.usados; return `<div class="f"><p>Creado ${cuando(x.creado, E.ahora)}. ${n} de ${x.maximo} celulares.</p><p class="sub">Vence ${cuando(x.vence, E.ahora)}</p><button data-cortar="${x.id}">Cortar</button></div>`; }).join('') : '<p class="sub">Ninguno.</p>')
+      + `<h2>Celulares (${q.length})</h2>` + (q.length ? q.map((x) => `<div class="f l"><p><b>${h(x.n)}</b><br><span class="sub">Visto ${x.visto ? cuando(x.visto, E.ahora) : 'nunca'}</span></p><button data-sacar="${x.id}"${x.zonas.length > 1 ? ` data-si-dice="Sí, sacar de ${h(x.zonas.map((z) => NOMBRES[z]).join(', ').replace(/, ([^,]*)$/, ' y $1'))}"` : ''}>Sacar</button></div>`).join('') : '<p class="sub">Ninguno.</p>') + '<p class="sub">Si corta un enlace o saca un celular, lo que tenga sin subir queda en ese celular. Sube cuando entre con un enlace nuevo de esta zona, y sigue siendo suyo.</p>');
+  }
+  async function cambia(d, boton) {
+    if (boton.disabled) return; boton.disabled = true; const r = await pide('z2_conteo_jefe_enlace', d);
+    if (!raiz || en !== 'enlaces') return; if (r.error === 'PIN') { deposito.removeItem(LLAVE); return pin(); } if (!r.ok) return enlaces(dice(r));
+    if (r.enlace) nuevo = r.enlace; sacado = d.que === 'celular' ? E.equipos.find((y) => String(y.id) === String(d.id)) ?? null : null; if (!(await traeEnlaces())) return; enlaces(); raiz.scrollTop = 0;
+  }
+  /** Cortar y sacar piden un segundo toque en el mismo botón. */
+  /** El segundo toque. La pantalla se vuelve a dibujar sola cada rato: lo ya tocado una vez se conserva 10 segundos, solo en esa zona. */
+  const deQue = (b) => op.zona + '|' + (b.dataset.a ?? b.dataset.cortar ?? b.dataset.sacar), arma = (b, t) => { b.dataset.si = 1; b.textContent = t; }, seguro = (b, t) => { if (b.dataset.si) { armado = null; return true; } arma(b, t); armado = { que: deQue(b), t, en: Date.now() }; return false; };
+  const rearma = () => { if (!armado) return; const b = Date.now() - armado.en < 1e4 && [...raiz.querySelectorAll('[data-a],[data-cortar],[data-sacar]')].find((x) => deQue(x) === armado.que); if (b) arma(b, armado.t); else armado = null; };
+  function atras() { if (en === 'producto' || en === 'linea' || en === 'enlaces') { en = 'lista'; nuevo = null;  vez++; if (D) { muestra(); lee(); } else lee(); raiz.scrollTop = donde; } else if (op.zona && en !== 'pin') { vez++; parar(); busca = ''; pesth = 'contados'; inicio(); } else cerrar(); }
+  async function toca(e) {
+    const b = e.target.closest('button'); if (!b) return; const d = b.dataset; if (en === 'lista') donde = raiz.scrollTop;   // para volver al mismo lugar de la lista
+    if (d.a === 'atras') ventana.history.state?.conteos ? ventana.history.back() : atras(); else if (d.a === 'leer') lee(); else if (d.a === 'enlaces') { avanza(); nuevo = sacado = null; enlacesDe(); } else if (d.z) { avanza(); op.zona = d.z; D = null; lee(); raiz.scrollTop = 0; } else if (d.h) { pesth = d.h; pintaHoja(); } else if (d.l) { avanza(); sel = d.l; en = 'linea'; aviso = ''; pintaLinea(); raiz.scrollTop = 0; }
+    else if (d.a === 'devolver') { if (deshace) quitar('devolver', null, b); } else if (d.quitar) { const r = en === 'producto' && PEST.flatMap(([k]) => R[k]).find((x) => x.p.k === sel); if (r) quitar('quitar', { d: { ref: d.quitar }, n: r.c.quien || 'Sin nombre', cant: cant(r.c.cant, r.p) }, b); else if (en === 'linea') { const x = [...R.contados, ...R.registrar].find((z) => z.id === sel), y = x?.partes.find((z) => String(z.equipo) === d.quitar); if (y) quitar('quitar', { d: { id: D.hoja.id, equipo: y.equipo, hasta: y.ultima, [x.sinRegistrar ? 'c' : 'k']: x.p[x.sinRegistrar ? 'c' : 'k'] }, n: y.quien, cant: cant(y.cant, x.p) }, b); } }
+    else if (d.a === 'abrir') { if (seguro(b, 'Sí, abrir para que cuenten')) { b.disabled = true; leeHoja('abrir'); } } else if (d.a === 'cerrar') { if (seguro(b, 'Ya nadie podrá contar. Toque otra vez')) { b.disabled = true; leeHoja('cerrar', { id: D.hoja.id }); } }
+    else if (d.p) { pest = d.p; muestra(); } else if (d.k) { avanza(); sel = d.k; en = 'producto'; muestra(); raiz.scrollTop = 0; }
+    else if (d.cortar) { if (seguro(b, d.siDice || 'Sí, cortar')) cambia({ que: 'cortar', id: d.cortar }, b); } else if (d.sacar) { if (seguro(b, d.siDice || 'Sí, sacar')) cambia({ que: 'celular', id: d.sacar }, b); }
+    else if (d.a === 'copiar') { try { await ventana.navigator.clipboard.writeText(nuevo); b.textContent = 'Copiado'; } catch { b.textContent = 'No se pudo. Mantenga el dedo en el enlace.'; } }
+  }
+  const envia = (e) => { e.preventDefault(); if (en === 'pin') entra(); else if (en === 'enlaces') cambia({ que: 'crear', dias: +$('#cdi').value, maximo: +$('#cma').value, cortar: !!$('#cco')?.checked }, $('form .pri')); };
+  // el botón «atrás» del celular vuelve un paso, no sale de MOS
+  const avanza = () => { try { ventana.history.pushState({ conteos: 1 }, ''); } catch { /* sin historial */ } }, vuelve = () => { if (raiz) atras(); }, seVe = () => { if (doc.visibilityState === 'visible' && D && (en === 'lista' || en === 'producto' || en === 'linea')) lee(); };
+  // los números del PIN no deben llegar a los atajos de teclado de MOS
+  const teclas = (e) => e.stopPropagation();
+  function abrir(o) {
+    if (raiz) return; op = { zona: null, ...o }; foco = doc.activeElement; raiz = doc.createElement('div'); raiz.id = 'cnt'; raiz.setAttribute('role', 'dialog'); raiz.setAttribute('aria-label', 'Conteos'); if (!doc.getElementById('cntEst')) { const s = doc.createElement('style'); s.id = 'cntEst'; s.textContent = ESTILO; doc.head.appendChild(s); }
+    doc.body.appendChild(raiz); raiz.addEventListener('click', toca); raiz.addEventListener('submit', envia); raiz.addEventListener('input', (e) => { if (e.target.id === 'cbu') { busca = e.target.value; $('#cli').innerHTML = listaHoja(); } }); raiz.addEventListener('keydown', teclas); ventana.addEventListener('popstate', vuelve); doc.addEventListener('visibilitychange', seVe); avanza(); pest = 'no'; D = null; lee();
+  }
+  function cerrar() { parar(); vez++; if (!raiz) return; ventana.removeEventListener('popstate', vuelve); doc.removeEventListener('visibilitychange', seVe); raiz.remove(); raiz = null; en = ''; D = R = E = nuevo = cat = deshace = null;  foco?.focus?.(); }
+  return { abrir, cerrar };
+}
+
+return { LLAVE, cuando, cant, permiso, crear };
+})();
+return { ...V.crear({ C, J, Z }), permiso: V.permiso };
+})();
